@@ -200,6 +200,13 @@ def precompile_picolibc_for_all_cores(kconf_syms):
     for core_name in scaiev.get_known_cores():
         core_support = scaiev.get_core_support(core_name)
         env_vars = core_support.get_tb_env_vars(kconf_syms)
+        # The CV-X-IF cores are not cocotb-simulable and define no TB env vars
+        # (no MMIO ctrl block), so there is no picolibc runtime to precompile
+        # for them. Their test programs are built by the tools/cvxif_sim
+        # runners; picolibc builds are keyed by (march, mabi, CTRL_BASE), so
+        # any matching build from a simulable core is shared anyway.
+        if not any(entry.startswith("CTRL_BASE=") for entry in env_vars):
+            continue
         ext = core_support.get_extensions()
         march = f"rv{ext.xlen}{ext.get_compiler_extensions()}"
         pico_inst_dir = picolibc.compile_picolibc(pico_dir, clang_path.removesuffix("++"), ar_path, as_path, nm_path, strip_path, march, ext.abi, scaiev.get_env_value(env_vars, "CTRL_BASE"))
