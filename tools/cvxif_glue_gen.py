@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CV-X-IF glue logic generator.
 
-Turns a Longnail-generated ISAX (``ISAX_<name>.yaml`` + ``ISAX_<name>.sv``,
+Turns a Longnail-generated ISAX (described by its ``ISAX_<name>.yaml``,
 scheduled against ``deps/longnail/datasheets/CVXIF.yaml``) into SystemVerilog
 glue that attaches it to a CORE-V-XIF (CV-X-IF) host.
 
@@ -46,7 +46,7 @@ What the glue does
    core-interface contract requires.
 
    The pipeline is as deep as the ISAX needs, taken from the stages that appear
-   in the generated ISAX ports (not from the datasheet's ``last stage``).
+   in the ISAX's schedule (not from the datasheet's ``last stage``).
    Because both ends of CV-X-IF are handshakes, an arbitrarily long ISAX just
    means a longer shadow pipeline -- there is no need for a decoupled writeback
    path, and CVXIF.yaml gives WrRD no ``latest``, so the scheduler never
@@ -58,22 +58,23 @@ What the glue does
    the interface requires to report back with ``we = 0``.
 
 Not supported (see the datasheet header for the reasoning): ``RdPC``/``WrPC``,
-``RdRD``, ``RdMem``/``WrMem``, ``RdX``/``WrX`` (ports ``RdCore``/``WrCore``),
-``MultiRdMem``/``MultiWrMem``,
+``RdRD``, ``RdMem``/``WrMem``, ``RdX``/``WrX`` (``XRd``/``XWr`` in the ISAX
+YAML), ``MultiRdMem``/``MultiWrMem``,
 ``always`` blocks, data-dependent ``WrRD`` valid, and custom registers.  Each
 is reported with a diagnostic instead of being silently mis-generated.
 
 Usage
 -----
     tools/cvxif_glue_gen.py outputs/run_N/ISAX_FOO.yaml -o outputs/run_N
-    tools/cvxif_glue_gen.py outputs/run_N/ISAX_FOO.yaml --sv path/to/ISAX_FOO.sv
+
+The ISAX YAML is the only input: the ports of the ``ISAX_<name>`` module follow
+from its schedule entries.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
-import re
 import sys
 from dataclasses import dataclass, field
 
@@ -92,11 +93,11 @@ class GlueError(Exception):
 class Instruction:
     name: str
     mask: str
-    # Interfaces of the instruction's schedule.
-    ifaces: set[str] = field(default_factory=set)
+    # The schedule entries: `interface`, `stage` and optional flags.
+    schedule: list[dict] = field(default_factory=list)
 
     def uses(self, iface: str) -> bool:
-        return iface in self.ifaces
+        return any(entry.get("interface") == iface for entry in self.schedule)
 
 
 @dataclass
@@ -131,11 +132,13 @@ def parse_isax_yaml(path: str) -> IsaxDesc:
                 raise GlueError(
                     f"{path}: instruction '{entry['instruction']}' needs an encoding "
                     f"`mask` string, got {mask!r}")
-            instructions.append(Instruction(
-                name=entry["instruction"],
-                mask=mask,
-                ifaces={s["interface"] for s in entry.get("schedule", []) or []},
-            ))
+            schedule = entry.get("schedule") or []
+            if not isinstance(schedule, list) or not all(
+                    isinstance(s, dict) for s in schedule):
+                raise GlueError(
+                    f"{path}: instruction '{entry['instruction']}' has a malformed "
+                    "`schedule`")
+            instructions.append(Instruction(entry["instruction"], mask, schedule))
         elif "always" in entry:
             raise GlueError(
                 f"{path}: ISAX '{entry['always']}' is an `always` block. CV-X-IF "
@@ -170,65 +173,11 @@ def mask_to_care_value(mask: str) -> tuple[int, int]:
 
 
 # --------------------------------------------------------------------------
-# ISAX module port list (ISAX_<name>.sv)
+# ISAX module ports
 # --------------------------------------------------------------------------
 
-
-@dataclass
-class SvPort:
-    name: str
-    direction: str  # "input" / "output"
-    width: int
-
-
-_PORT_ITEM_RE = re.compile(
-    r"^(?:(input|output)\s+(?:wire|logic|reg)?\s*)?"
-    r"(?:\[\s*(\d+)\s*:\s*(\d+)\s*\]\s*)?"
-    r"(\w+)$")
-
-
-def parse_sv_ports(path: str, module: str) -> list[SvPort]:
-    """Port list of `module` in a CIRCT-emitted SystemVerilog file.
-
-    CIRCT groups ports: only the first name of a group carries the direction
-    and the range, the rest inherit both.
-    """
-    with open(path) as f:
-        text = f.read()
-    text = re.sub(r"//[^\n]*", "", text)
-    m = re.search(r"^module\s+" + re.escape(module) + r"\s*\((.*?)\n\s*\);",
-                  text, re.S | re.M)
-    if not m:
-        raise GlueError(f"{path}: could not find the port list of module '{module}'")
-
-    ports: list[SvPort] = []
-    direction = None
-    width = 1
-    for item in m.group(1).split(","):
-        item = " ".join(item.split())
-        if not item:
-            continue
-        pm = _PORT_ITEM_RE.match(item)
-        if not pm:
-            raise GlueError(f"{path}: cannot parse port declaration '{item}'")
-        new_dir, msb, lsb, name = pm.groups()
-        if new_dir:
-            direction = new_dir
-            width = 1  # a new group without a range is a 1-bit group
-        if msb is not None:
-            width = int(msb) - int(lsb) + 1
-        if direction is None:
-            raise GlueError(f"{path}: port '{name}' has no direction")
-        ports.append(SvPort(name, direction, width))
-    return ports
-
-
-# --------------------------------------------------------------------------
-# Port classification
-# --------------------------------------------------------------------------
-
-# Interface prefixes CV-X-IF cannot serve, with the reason reported to the user.
-_UNSUPPORTED_HEADS = {
+# Interfaces CV-X-IF cannot serve, with the reason reported to the user.
+_UNSUPPORTED_IFACES = {
     "RdPC": "x_issue_req_t carries no program counter",
     "WrPC": "CV-X-IF explicitly excludes control-transfer instructions",
     "RdRD": "the interface offers rs1/rs2 only, there is no read port for rd",
@@ -236,66 +185,77 @@ _UNSUPPORTED_HEADS = {
     "WrMem": "the memory (request/response) interface was removed in CV-X-IF v1.0",
     "MultiRdMem": "no counterpart in CV-X-IF",
     "MultiWrMem": "no counterpart in CV-X-IF",
-    # The ports of the datasheet interfaces RdX / WrX.
-    "RdCore": "CV-X-IF has no register-file access by index (RdX)",
-    "WrCore": "CV-X-IF has no register-file access by index (WrX)",
+    # The datasheet interfaces RdX / WrX.
+    "XRd": "CV-X-IF has no register-file access by index",
+    "XWr": "CV-X-IF has no register-file access by index",
+}
+
+# Interface -> (direction, width) of its port on the ISAX module.
+_IFACE_PORTS = {
+    "RdInstr": ("input", 32),
+    "RdRS1": ("input", 32),
+    "RdRS2": ("input", 32),
+    "RdIValid": ("input", 1),
+    "RdStall": ("input", 1),
+    "RdFlush": ("input", 1),
+    "WrStall": ("output", 1),
+    "WrRD": ("output", 32),
 }
 
 
 @dataclass
-class ClassifiedPort:
-    port: SvPort
-    head: str              # "RdRS1", "WrRD", ...
+class IsaxPort:
+    name: str
+    direction: str         # "input" / "output"
+    width: int
+    head: str              # interface: "RdRS1", "WrRD", ...
     instr: str             # instruction name
     stage: int
-    kind: str = ""         # "", "validReq", "addr", "size", "validResp"
+    kind: str = ""         # "" for the data port, or "validReq"
 
 
-def classify_ports(desc: IsaxDesc, ports: list[SvPort]) -> list[ClassifiedPort]:
-    instr_names = sorted((i.name for i in desc.instructions), key=len, reverse=True)
-    out: list[ClassifiedPort] = []
+def isax_ports(desc: IsaxDesc) -> list[IsaxPort]:
+    """Ports of the ISAX module besides clock and reset.
 
-    for p in ports:
-        if p.name in ("clk_i", "rst_i"):
-            continue
-        m = re.match(r"^(.*)_(\d+)_(i|o)$", p.name)
-        if not m:
-            raise GlueError(
-                f"ISAX port '{p.name}' does not follow the "
-                "<iface>_<owner>_<stage>_<i|o> naming scheme and cannot be "
-                "connected by the CV-X-IF glue")
-        rest, stage_s, _ = m.groups()
-        stage = int(stage_s)
+    Longnail emits one port per schedule entry, named after SCAIE-V's scheme
+    `<interface>_<instruction>_<stage>_<i|o>`; an entry with `has valid` adds
+    `<interface>_validReq_<instruction>_<stage>_o`.
 
-        for name in instr_names:
-            if rest.endswith("_" + name):
-                instr = name
-                head = rest[: -len(name) - 1]
-                break
-        else:
-            raise GlueError(f"ISAX port '{p.name}' names no known instruction")
+    This holds for a schedule against CVXIF.yaml. A datasheet that bounds WrRD
+    with a `latest` makes Longnail move a later write to a `WrRD_spawn_*` port;
+    the YAML marks that only for a decoupled write (`is decoupled`), so a
+    stalling write past such a bound is not recognised here and the generated
+    instance then names a port the ISAX module does not have.
+    """
+    out: list[IsaxPort] = []
+    for instr in desc.instructions:
+        for entry in instr.schedule:
+            iface = entry.get("interface")
+            stage = entry.get("stage")
+            if not isinstance(iface, str) or not isinstance(stage, int):
+                raise GlueError(
+                    f"instruction '{instr.name}': schedule entry {entry!r} needs an "
+                    "`interface` name and an integer `stage`")
+            where = f"instruction '{instr.name}', {iface} in stage {stage}"
+            if iface in _UNSUPPORTED_IFACES:
+                raise GlueError(
+                    f"{where}: the CV-X-IF glue cannot provide this interface: "
+                    f"{_UNSUPPORTED_IFACES[iface]}.")
+            if iface not in _IFACE_PORTS:
+                raise GlueError(f"{where}: unrecognised interface")
+            if entry.get("is decoupled"):
+                raise GlueError(
+                    f"{where}: decoupled (spawn) interface. CVXIF.yaml never "
+                    "decouples WrRD (it has no `latest`); was the ISAX scheduled "
+                    "against another datasheet?")
 
-        kind = ""
-        for suffix in ("_validResp", "_validReq", "_addr", "_size"):
-            if head.endswith(suffix):
-                kind = suffix[1:]
-                head = head[: -len(suffix)]
-                break
-        if head.endswith("_spawn"):
-            raise GlueError(
-                f"ISAX port '{p.name}' is a decoupled (spawn) interface. CVXIF.yaml "
-                "never decouples WrRD (it has no `latest`); was the ISAX scheduled "
-                "against another datasheet?")
-
-        if head in _UNSUPPORTED_HEADS:
-            raise GlueError(
-                f"ISAX port '{p.name}' requests the '{head}' interface, which the "
-                f"CV-X-IF glue cannot provide: {_UNSUPPORTED_HEADS[head]}.")
-        if head not in ("RdInstr", "RdRS1", "RdRS2", "RdIValid", "RdStall",
-                        "RdFlush", "WrStall", "WrRD"):
-            raise GlueError(f"ISAX port '{p.name}': unrecognised interface '{head}'")
-
-        out.append(ClassifiedPort(p, head, instr, stage, kind))
+            direction, width = _IFACE_PORTS[iface]
+            suffix = "i" if direction == "input" else "o"
+            out.append(IsaxPort(f"{iface}_{instr.name}_{stage}_{suffix}",
+                                direction, width, iface, instr.name, stage))
+            if entry.get("has valid"):
+                out.append(IsaxPort(f"{iface}_validReq_{instr.name}_{stage}_o",
+                                    "output", 1, iface, instr.name, stage, "validReq"))
     return out
 
 
@@ -357,13 +317,13 @@ def _or_terms(terms: list[str], zero: str = "1'b0") -> str:
 
 
 class GlueGenerator:
-    def __init__(self, desc: IsaxDesc, cports: list[ClassifiedPort],
-                 isax_module: str, sources: tuple[str, str],
+    def __init__(self, desc: IsaxDesc, cports: list[IsaxPort],
+                 isax_module: str, yaml_src: str,
                  no_input_buffer: bool = True, ooo_result: bool = True):
         self.desc = desc
         self.cports = cports
         self.isax_module = isax_module
-        self.sources = sources
+        self.yaml_src = yaml_src
         # Bypassing the input buffer feeds the core's operand bus combinationally into
         # ISAX stage 0 -- measured arriving at ~92% of the period on CV32E40X -- so it
         # trades 125 register bits for the interface's worst timing path.
@@ -377,7 +337,7 @@ class GlueGenerator:
 
         self._check_unsupported()
 
-        self.by_head: dict[str, list[ClassifiedPort]] = {}
+        self.by_head: dict[str, list[IsaxPort]] = {}
         for cp in cports:
             self.by_head.setdefault(cp.head, []).append(cp)
 
@@ -388,7 +348,7 @@ class GlueGenerator:
         self.rs1_instrs = sorted({i.name for i in self.instrs if i.uses("RdRS1")})
         self.rs2_instrs = sorted({i.name for i in self.instrs if i.uses("RdRS2")})
 
-        self.wrrd_at: dict[int, list[ClassifiedPort]] = {}
+        self.wrrd_at: dict[int, list[IsaxPort]] = {}
         for cp in self.by_head.get("WrRD", []):
             if cp.kind == "":
                 self.wrrd_at.setdefault(cp.stage, []).append(cp)
@@ -447,7 +407,7 @@ class GlueGenerator:
         for cp in self.cports:
             if cp.head == "WrRD" and cp.kind == "validReq":
                 raise GlueError(
-                    f"'{cp.port.name}': instruction '{cp.instr}' writes rd "
+                    f"'{cp.name}': instruction '{cp.instr}' writes rd "
                     "conditionally. CV-X-IF requires result.we to equal the "
                     "issue_resp.writeback reported at decode time, so a "
                     "data-dependent writeback cannot be expressed. Make the "
@@ -485,14 +445,13 @@ class GlueGenerator:
         return w.text()
 
     def _header(self, w: SvWriter) -> None:
-        yaml_src, sv_src = self.sources
         w(f"""
         // {"=" * 74}
         // CV-X-IF glue logic for ISAX '{self.desc.name}'.
         //
         // Generated by tools/cvxif_glue_gen.py -- DO NOT EDIT.
-        //   ISAX description : {yaml_src}
-        //   ISAX module      : {sv_src}
+        //   ISAX description : {self.yaml_src}
+        //   ISAX module      : {self.isax_module}
         //   Virtual datasheet: deps/longnail/datasheets/CVXIF.yaml
         //
         // Shadow pipeline stages : 0 .. {self.lmax}
@@ -832,7 +791,7 @@ class GlueGenerator:
 
         """)
         for s in range(self.lmax + 1):
-            terms = [f"{cp.port.name}_w"
+            terms = [f"{cp.name}_w"
                      for cp in self.by_head.get("WrStall", []) if cp.stage == s]
             # OOO: a stage that has a result ready but lost the arbitration for the single
             # result port holds its entry in place. No FIFO -- the shadow pipeline itself
@@ -854,9 +813,9 @@ class GlueGenerator:
         """Result payload of the instruction leaving `stage`."""
         base = f"sp_data_q[{stage}]" if stage in self.data_stages else "32'h0"
         expr = base
-        for cp in sorted(self.wrrd_at.get(stage, []), key=lambda c: c.port.name):
+        for cp in sorted(self.wrrd_at.get(stage, []), key=lambda c: c.name):
             expr = (f"(sp_idx_q[{stage}] == IDXW'({self.idx[cp.instr]})) ? "
-                    f"{cp.port.name}_w : {expr}")
+                    f"{cp.name}_w : {expr}")
         return expr
 
     def _pipeline(self, w: SvWriter) -> None:
@@ -950,8 +909,8 @@ class GlueGenerator:
 
           // Per-instruction, per-stage instruction-valid for the ISAX.
         """)
-        for cp in sorted(self.by_head.get("RdIValid", []), key=lambda c: c.port.name):
-            w(f"  wire {cp.port.name}_w = sp_valid_q[{cp.stage}] "
+        for cp in sorted(self.by_head.get("RdIValid", []), key=lambda c: c.name):
+            w(f"  wire {cp.name}_w = sp_valid_q[{cp.stage}] "
               f"& (sp_idx_q[{cp.stage}] == IDXW'({self.idx[cp.instr]}));")
 
     def _operand_staging(self, w: SvWriter) -> None:
@@ -977,8 +936,8 @@ class GlueGenerator:
                 rhs = src[head] if s == 0 else f"{sig[head]}_q[{s - 1}]"
                 w(f"    if (!sp_hold[{s}]) {sig[head]}_q[{s}] <= {rhs};")
             w("  end")
-            for cp in sorted(self.by_head.get(head, []), key=lambda c: c.port.name):
-                w(f"  wire [31:0] {cp.port.name}_w = {sig[head]}_q[{cp.stage}];")
+            for cp in sorted(self.by_head.get(head, []), key=lambda c: c.name):
+                w(f"  wire [31:0] {cp.name}_w = {sig[head]}_q[{cp.stage}];")
 
     def _result_ooo(self, w: SvWriter) -> None:
         """Out-of-order result emission: each WrRD stage bids for the single result port.
@@ -1112,11 +1071,11 @@ class GlueGenerator:
         # One wire per ISAX output, declared BEFORE any section that reads them
         # (Genus rejects forward references).
         for cp in self.cports:
-            if cp.port.direction != "output":
+            if cp.direction != "output":
                 continue
-            width = cp.port.width
+            width = cp.width
             decl = "wire" + (f" [{width - 1}:0]" if width > 1 else "")
-            w(f"  {decl} {cp.port.name}_w;")
+            w(f"  {decl} {cp.name}_w;")
 
     def _isax_instance(self, w: SvWriter) -> None:
         w.section("ISAX instance")
@@ -1129,17 +1088,17 @@ class GlueGenerator:
         """)
         for i, cp in enumerate(self.cports):
             sep = "," if i + 1 < len(self.cports) else ""
-            w(f"    .{cp.port.name} ({self._connect(cp)}){sep}")
+            w(f"    .{cp.name} ({self._connect(cp)}){sep}")
         w("  );")
 
-    def _connect(self, cp: ClassifiedPort) -> str:
-        if cp.port.direction == "output":
-            return cp.port.name + "_w"
+    def _connect(self, cp: IsaxPort) -> str:
+        if cp.direction == "output":
+            return cp.name + "_w"
         if cp.head == "RdStall":
             return f"sp_rdstall[{cp.stage}]"
         if cp.head == "RdFlush":
-            return f"{cp.port.width}'b0"
-        return cp.port.name + "_w"
+            return f"{cp.width}'b0"
+        return cp.name + "_w"
 
     def _assertions(self, w: SvWriter) -> None:
         w.section("Simulation-only checks")
@@ -1170,22 +1129,11 @@ class GlueGenerator:
 # --------------------------------------------------------------------------
 
 
-def generate(yaml_path: str, sv_path: str | None = None,
-             out_dir: str | None = None,
+def generate(yaml_path: str, out_dir: str | None = None,
              no_input_buffer: bool = True,
              ooo_result: bool = True) -> str:
     desc = parse_isax_yaml(yaml_path)
-    module = f"ISAX_{desc.name}"
-    if sv_path is None:
-        sv_path = os.path.join(os.path.dirname(yaml_path) or ".", module + ".sv")
-    if not os.path.isfile(sv_path):
-        raise GlueError(
-            f"{sv_path}: not found. The glue is generated against the actual port "
-            "list of the Longnail-emitted ISAX module; pass it with --sv.")
-
-    ports = parse_sv_ports(sv_path, module)
-    cports = classify_ports(desc, ports)
-    gen = GlueGenerator(desc, cports, module, (yaml_path, sv_path),
+    gen = GlueGenerator(desc, isax_ports(desc), f"ISAX_{desc.name}", yaml_path,
                         no_input_buffer=no_input_buffer, ooo_result=ooo_result)
 
     out_dir = out_dir or (os.path.dirname(yaml_path) or ".")
@@ -1200,7 +1148,6 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Generate CV-X-IF glue logic for a Longnail-generated ISAX.")
     ap.add_argument("isax_yaml", help="ISAX_<name>.yaml emitted by -generate-isax-ports")
-    ap.add_argument("--sv", help="ISAX_<name>.sv (default: next to the YAML)")
     ap.add_argument("-o", "--out-dir", help="output directory (default: YAML's dir)")
     ap.add_argument("--in-order-result", dest="ooo_result", action="store_false",
                     help="emit results in program order: every result rides 32-bit "
@@ -1217,7 +1164,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        path = generate(args.isax_yaml, args.sv, args.out_dir,
+        path = generate(args.isax_yaml, args.out_dir,
                         no_input_buffer=args.no_input_buffer,
                         ooo_result=args.ooo_result)
     except GlueError as e:
