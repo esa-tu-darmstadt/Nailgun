@@ -14,7 +14,7 @@ from scaiev import CoreExtensions
 #
 # `make ci` runs cvxif.run_cvxif(), which populates the output tree with the
 # copied core, the generated glue + the CV-X-IF v1.0 translation wrapper
-# (`--cva6-wrapper`; CVA6 speaks v1.0, not rev 458c8a73), the top and a
+# (tools/cvxif_sim/cvxif_coproc_cva6.sv; CVA6 speaks v1.0, not rev 458c8a73), the top and a
 # filelist.f. The datasheet is CVXIF.yaml, the interface datasheet, not a
 # pipeline model of CVA6 -- the ISAX schedules against the handshakes.
 #
@@ -57,10 +57,10 @@ class CVA6UpstreamSupport(CVXIFCoreSupport):
     def get_upstream_core_dir(self) -> str:
         return CVA6_UPSTREAM_DIR
 
-    def cvxif_glue_args(self) -> list[str]:
+    def get_coproc_wrapper(self) -> str:
         # CVA6 speaks CV-X-IF v1.0: struct ports, operands on the register
-        # channel. --no-wrapper drops the (useless here) cv32e40x_if_xif one.
-        return ["--cva6-wrapper", "--no-wrapper"]
+        # channel.
+        return os.path.join("tools", "cvxif_sim", "cvxif_coproc_cva6.sv")
 
     def get_top_files(self) -> list[str]:
         return [os.path.join("tools", "cvxif_sim", "cvxif_cva6_top.sv")]

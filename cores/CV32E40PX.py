@@ -20,7 +20,7 @@ from scaiev import CoreExtensions
 #
 # `make ci` runs cvxif.run_cvxif(), which populates the output tree with the
 # copied core, the generated glue + the struct-unpacking wrapper
-# (`--e40px-wrapper`), the top and a filelist.f. Simulation is the regular
+# (tools/cvxif_sim/cvxif_coproc_e40px.sv), the top and a filelist.f. Simulation is the regular
 # cocotb flow, through SCAIE-V's `cv32e40x_tb_wrapper.v`:
 #
 #   CORE=CV32E40PX ISAXES=SPARKLE SIM_ENABLE=y \
@@ -51,10 +51,10 @@ class CV32E40PXSupport(CVXIFCoreSupport):
     def get_upstream_core_dir(self) -> str:
         return CV32E40PX_DIR
 
-    def cvxif_glue_args(self) -> list[str]:
+    def get_coproc_wrapper(self) -> str:
         # Same interface revision as CV32E40X, packaged as packed structs in
         # cv32e40px_core_v_xif_pkg: field-for-field unpack wrapper.
-        return ["--e40px-wrapper", "--no-wrapper"]
+        return os.path.join("tools", "cvxif_sim", "cvxif_coproc_e40px.sv")
 
     def get_core_patches(self) -> list[str]:
         # Two core-side XIF bugs in upstream x-heep/cv32e40px (both in the

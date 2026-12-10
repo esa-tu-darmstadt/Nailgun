@@ -105,9 +105,12 @@ class CVXIFCoreSupport(CoreSupport):
         """The pristine upstream checkout under deps/ this core builds from."""
         raise NotImplementedError
 
-    def cvxif_glue_args(self) -> list[str]:
-        """Per-core wrapper flags for tools/cvxif_glue_gen.py."""
-        return []
+    def get_coproc_wrapper(self) -> str:
+        """The static wrapper (tools/cvxif_sim/cvxif_coproc_<core>.sv) that
+        binds the generated `cvxif_glue` to this core's interface flavour. Its
+        module name equals its file name; the top instantiates it through the
+        CVXIF_COPROC define."""
+        raise NotImplementedError
 
     def get_core_patches(self) -> list[str]:
         """Patches (patch -p1 format) required on the copied core sources."""
@@ -193,19 +196,17 @@ def run_cvxif(core, isax_desc, out_dir, kconf_syms):
     for patch in core_support.get_core_patches():
         _apply_core_patch(target_dir, patch)
 
-    # 3. Glue + coprocessor wrapper from the Longnail ISAX YAML. Without an
-    #    ISAX there is nothing to generate: the top ties the interface off
-    #    itself when CVXIF_COPROC is not defined (a CPU-only baseline design).
+    # 3. Glue generated from the Longnail ISAX YAML, plus the core's static
+    #    coprocessor wrapper around it. Without an ISAX there is nothing to
+    #    attach: the top ties the interface off itself when CVXIF_COPROC is
+    #    not defined (a CPU-only baseline design).
     if no_isax:
         print(" - NO_ISAX: nothing on the interface (the top ties it off)")
     else:
-        glue_args = list(core_support.cvxif_glue_args())
-        # Speculative admission is the generator's default; only the opt-out is passed.
-        if _kconf_y(kconf_syms, "CVXIF_NON_SPECULATIVE"):
-            glue_args.append("--non-speculative")
+        glue_args = []
         # Out-of-order emission and the input-buffer bypass are the generator's defaults;
-        # only the opt-outs are passed. Both fall back on their own where they cannot
-        # apply (an ISAX observing the interface after its WrRD; a commit-gated build).
+        # only the opt-outs are passed. Out-of-order emission falls back on its own for
+        # an ISAX that observes the interface after its WrRD.
         if _kconf_y(kconf_syms, "CVXIF_IN_ORDER_RESULT"):
             glue_args.append("--in-order-result")
         if _kconf_y(kconf_syms, "CVXIF_INPUT_BUFFER"):
@@ -216,6 +217,7 @@ def run_cvxif(core, isax_desc, out_dir, kconf_syms):
         run_cmd.run(".", f"python3 tools/cvxif_glue_gen.py {' '.join(glue_args)} "
                          f"{isax_desc} -o {target_dir}",
                     "CV-X-IF glue generation failed", error.CVXIF_BASE + 2)
+        shutil.copy(core_support.get_coproc_wrapper(), target_dir)
 
     # 4. The top: core + coprocessor on the interface.
     top_files = [os.path.abspath(f) for f in core_support.get_top_files()]
@@ -236,7 +238,7 @@ def run_cvxif(core, isax_desc, out_dir, kconf_syms):
     core_srcs, incdirs, defines = core_support.get_cvxif_core_filelist(target_dir)
 
     # Glue, coprocessor wrapper and the copied top(s). The protocol testbench
-    # (tb_cvxif_glue_*.sv) is sim-only and deliberately not matched.
+    # (tb_cvxif_glue.sv) is sim-only and deliberately not matched.
     glue_srcs = sorted(os.path.basename(f)
                        for f in glob.glob(os.path.join(target_dir, "cvxif_*.sv")))
     # The coprocessor datapath: ISAX SV + any split-datapath operator modules.
@@ -249,15 +251,16 @@ def run_cvxif(core, isax_desc, out_dir, kconf_syms):
         isax_srcs = [os.path.relpath(p, target_dir) for p in isax_srcs]
 
     # The tops instantiate the coprocessor named by the CVXIF_COPROC macro and
-    # tie the interface off without it -- so a missing define must not go
-    # unnoticed when there IS an ISAX.
+    # tie the interface off without it -- so a stale wrapper from an earlier
+    # run must not end up in the file list next to the right one.
     coproc = [f for f in glue_srcs if f.startswith("cvxif_coproc_")]
     if not no_isax:
-        if len(coproc) != 1:
-            error.exit_error("CV-X-IF: expected exactly one generated coprocessor wrapper "
-                             f"(cvxif_coproc_*.sv) in {target_dir}, found {coproc}",
+        wrapper = os.path.basename(core_support.get_coproc_wrapper())
+        if coproc != [wrapper]:
+            error.exit_error(f"CV-X-IF: expected only the coprocessor wrapper {wrapper} "
+                             f"in {target_dir}, found {coproc}",
                              error.CVXIF_BASE + 4)
-        defines = defines + [f"CVXIF_COPROC={coproc[0][:-len('.sv')]}"]
+        defines = defines + [f"CVXIF_COPROC={wrapper[:-len('.sv')]}"]
 
     filelist = os.path.join(target_dir, "filelist.f")
     missing = [s for s in core_srcs + glue_srcs + isax_srcs

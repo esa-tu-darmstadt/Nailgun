@@ -7,7 +7,7 @@
 //
 // This is upstream `corev_apu/src/ariane.sv` with one thing changed: instead of
 // the `gen_cvxif` block that instantiates `cvxif_example_coprocessor`, the
-// generated `cvxif_coproc_cva6_<name>` goes on the interface. Everything else --
+// `cvxif_coproc_cva6` wrapper around the generated glue goes on the interface. Everything else --
 // the type construction from CVA6Cfg, the cva6 instantiation, the AXI ports --
 // is upstream's own wiring.
 //

@@ -13,8 +13,8 @@ from scaiev import CoreExtensions
 # core's own eXtension interface, so its datasheet is CVXIF.yaml.
 #
 # `make ci` runs cvxif.run_cvxif(), which populates the output tree with the
-# copied (and patched) core, the generated glue + `cv32e40x_if_xif` wrapper,
-# the top and a filelist.f. Simulation is the regular cocotb flow, through
+# copied (and patched) core, the generated glue + the `cv32e40x_if_xif` wrapper
+# (tools/cvxif_sim/cvxif_coproc_e40x.sv), the top and a filelist.f. Simulation is the regular cocotb flow, through
 # SCAIE-V's `cv32e40x_tb_wrapper.v`:
 #
 #   CORE=CV32E40X_UPSTREAM ISAXES=SPARKLE SIM_ENABLE=y \
@@ -49,9 +49,9 @@ class CV32E40XUpstreamSupport(CVXIFCoreSupport):
     def get_upstream_core_dir(self) -> str:
         return CV32E40X_UPSTREAM_DIR
 
-    def cvxif_glue_args(self) -> list[str]:
-        # Default flavor: glue + the `cv32e40x_if_xif` interface wrapper.
-        return []
+    def get_coproc_wrapper(self) -> str:
+        # Binds the glue to the `cv32e40x_if_xif` interface modports.
+        return os.path.join("tools", "cvxif_sim", "cvxif_coproc_e40x.sv")
 
     def get_core_patches(self) -> list[str]:
         # Upstream's unmerged XIF writeback fix (issue #941 / PR #891): the
