@@ -1483,9 +1483,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--testbench", action="store_true",
                     help="also emit a self-checking CV-X-IF protocol testbench")
     ap.add_argument("--in-order-result", dest="ooo_result", action="store_false",
-                    help="force the pre-2026 in-order emission: every result rides 32-bit "
-                         "staging registers to the last stage so one ordered result "
-                         "transaction suffices. Out-of-order emission is the default.")
+                    help="emit results in program order: every result rides 32-bit "
+                         "staging registers to the last stage. Required by hosts that "
+                         "assign a result to their oldest outstanding offloaded "
+                         "instruction without checking its id (CV32E40X). The default "
+                         "hands each result over at the stage that produces it, which "
+                         "can reorder results of instructions writing rd at different "
+                         "stages.")
     ap.add_argument("--input-buffer", dest="no_input_buffer", action="store_false",
                     help="keep the issue->stage-0 staging register. Bypassing it is the "
                          "default; keep it if the combinational path from the core's "

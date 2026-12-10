@@ -56,6 +56,10 @@ class CV32E40PXSupport(CVXIFCoreSupport):
         # cv32e40px_core_v_xif_pkg: field-for-field unpack wrapper.
         return os.path.join("tools", "cvxif_sim", "cvxif_coproc_e40px.sv")
 
+    def requires_in_order_results(self) -> bool:
+        # The result is written to result.rd (cv32e40px_ex_stage.sv).
+        return False
+
     def get_core_patches(self) -> list[str]:
         # Two core-side XIF bugs in upstream x-heep/cv32e40px (both in the
         # result path; see the patch headers and docs/cvxif.md):

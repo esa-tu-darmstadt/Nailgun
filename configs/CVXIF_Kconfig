@@ -1,21 +1,6 @@
 menu "CV-X-IF integration configuration"
 	depends on CORE_CV32E40X_UPSTREAM || CORE_CVA6_UPSTREAM || CORE_CV32E40PX
 
-	config CVXIF_IN_ORDER_RESULT
-		bool "In-order result emission (stage results to the last stage)"
-		default n
-		help
-			By default each result is handed over at the stage that
-			produces it, and the entry retires there; stages arbitrate
-			for the single result port (deepest = oldest first) and a
-			loser stalls in place. That removes the 32-bit staging
-			registers that used to drag every result to the last stage.
-
-			Set this to force the old in-order emission. Needed only if
-			the host cannot accept results out of order -- CV32E40X can
-			(fpu_ss runs OUT_OF_ORDER=1 on it). An ISAX that still
-			observes the interface after its WrRD falls back on its own.
-
 	config CVXIF_INPUT_BUFFER
 		bool "Keep the issue -> stage-0 input buffer"
 		default n

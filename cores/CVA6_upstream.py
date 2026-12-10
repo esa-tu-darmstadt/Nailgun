@@ -62,6 +62,11 @@ class CVA6UpstreamSupport(CVXIFCoreSupport):
         # channel.
         return os.path.join("tools", "cvxif_sim", "cvxif_coproc_cva6.sv")
 
+    def requires_in_order_results(self) -> bool:
+        # The result is matched to its scoreboard entry by result.id
+        # (cvxif_fu.sv).
+        return False
+
     def get_top_files(self) -> list[str]:
         return [os.path.join("tools", "cvxif_sim", "cvxif_cva6_top.sv")]
 

@@ -53,6 +53,13 @@ class CV32E40XUpstreamSupport(CVXIFCoreSupport):
         # Binds the glue to the `cv32e40x_if_xif` interface modports.
         return os.path.join("tools", "cvxif_sim", "cvxif_coproc_e40x.sv")
 
+    def requires_in_order_results(self) -> bool:
+        # The WB stage writes the result into the destination register of the
+        # offloaded instruction it holds, without checking result.id or
+        # result.rd (cv32e40x_wb_stage.sv, "TODO:XIF Check whether result IDs
+        # match").
+        return True
+
     def get_core_patches(self) -> list[str]:
         # Upstream's unmerged XIF writeback fix (issue #941 / PR #891): the
         # issue_resp flags are not sticky, so an offloaded instruction

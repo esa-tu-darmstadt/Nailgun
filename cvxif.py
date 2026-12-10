@@ -112,6 +112,13 @@ class CVXIFCoreSupport(CoreSupport):
         CVXIF_COPROC define."""
         raise NotImplementedError
 
+    def requires_in_order_results(self) -> bool:
+        """Whether the core must receive CV-X-IF results in program order.
+        True for a core that hands each result to its oldest outstanding
+        offloaded instruction without looking at `result.id` or `result.rd`;
+        the glue then emits results in order (`--in-order-result`)."""
+        raise NotImplementedError
+
     def get_core_patches(self) -> list[str]:
         """Patches (patch -p1 format) required on the copied core sources."""
         return []
@@ -205,9 +212,9 @@ def run_cvxif(core, isax_desc, out_dir, kconf_syms):
     else:
         glue_args = []
         # Out-of-order emission and the input-buffer bypass are the generator's defaults;
-        # only the opt-outs are passed. Out-of-order emission falls back on its own for
-        # an ISAX that observes the interface after its WrRD.
-        if _kconf_y(kconf_syms, "CVXIF_IN_ORDER_RESULT"):
+        # only the opt-outs are passed. Out-of-order emission also falls back on its own
+        # for an ISAX that observes the interface after its WrRD.
+        if core_support.requires_in_order_results():
             glue_args.append("--in-order-result")
         if _kconf_y(kconf_syms, "CVXIF_INPUT_BUFFER"):
             glue_args.append("--input-buffer")
