@@ -1,6 +1,6 @@
-// CV32E40PX + CV-X-IF coprocessor top for simulation.
+// CV32E40PX + CV-X-IF coprocessor top (simulation and synthesis).
 //
-// Builds against pristine upstream esl-epfl/cv32e40px (deps/cv32e40px). Note
+// Builds against pristine upstream x-heep/cv32e40px (deps/cv32e40px). Note
 // which core this is: **not** CV32E40P (no X-interface at all) and **not**
 // CV32E40X (a different core, with the interface as a SystemVerilog interface).
 // CV32E40PX is the CV32E40P derivative that adds CV-X-IF, and it packages the

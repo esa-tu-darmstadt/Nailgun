@@ -158,17 +158,26 @@ def _kconf_y(kconf_syms, name) -> bool:
     return name in kconf_syms and kconf_syms[name].str_value == "y"
 
 
+def _require_pristine_checkout(core_src):
+    """Refuse an upstream checkout whose tracked files are modified: core
+    changes belong in core_patches/, where every output tree gets them."""
+    status = subprocess.run(["git", "-C", core_src, "status", "--porcelain",
+                             "--untracked-files=no", "--", "."],
+                            capture_output=True, text=True)
+    if status.returncode != 0:
+        return  # not a git checkout (e.g. an unpacked release): nothing to compare against
+    if status.stdout.strip():
+        error.exit_error(f"Upstream core checkout {core_src} has local modifications:\n"
+                         f"{status.stdout.rstrip()}\n"
+                         f"Restore it (git -C {core_src} checkout -- .) and put core "
+                         f"changes into core_patches/ instead.", error.USER_ERROR)
+
+
 def _apply_core_patch(target_dir, patch_file):
-    """Apply `patch_file` to the copied core tree, tolerating a checkout that
-    already carries it (a checkout patched in place)."""
+    """Apply `patch_file` to the copied core tree."""
     patch_file = os.path.abspath(patch_file)
     if not os.path.isfile(patch_file):
         error.exit_error(f"CV-X-IF core patch not found: {patch_file}", error.USER_ERROR)
-    reverse_check = subprocess.run(f"patch -p1 -R --dry-run -s -f < {patch_file}",
-                                   shell=True, cwd=target_dir, capture_output=True)
-    if reverse_check.returncode == 0:
-        print(f" - Core patch already applied: {os.path.basename(patch_file)}")
-        return
     print(f" - Applying core patch {os.path.basename(patch_file)}")
     run_cmd.run(target_dir, f"patch -p1 -s -f < {patch_file}",
                 f"Could not apply CV-X-IF core patch {patch_file}", error.CVXIF_BASE + 1)
@@ -197,6 +206,7 @@ def run_cvxif(core, isax_desc, out_dir, kconf_syms):
     core_src = core_support.get_upstream_core_dir()
     if not os.path.isdir(core_src):
         error.exit_error(f"Upstream core checkout missing: {core_src}", error.USER_ERROR)
+    _require_pristine_checkout(core_src)
     print(f" - Copying core sources from {core_src}")
     scaiev.copy_folder_contents(core_support, core_src, target_dir)
 

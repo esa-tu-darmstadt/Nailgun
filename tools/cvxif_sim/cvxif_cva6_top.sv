@@ -1,4 +1,4 @@
-// CVA6 + CV-X-IF coprocessor top for simulation.
+// CVA6 + CV-X-IF coprocessor top (simulation and synthesis).
 //
 // Builds against pristine upstream openhwgroup/cva6 (deps/cva6_upstream), not
 // the SCAIE-V fork: the ISAX reaches the core only through the standard
