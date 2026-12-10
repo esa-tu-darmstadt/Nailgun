@@ -4,7 +4,6 @@
 Turns a Longnail-generated ISAX (``ISAX_<name>.yaml`` + ``ISAX_<name>.sv``,
 scheduled against ``deps/longnail/datasheets/CVXIF.yaml``) into SystemVerilog
 glue that attaches it to a CORE-V-XIF (CV-X-IF) host -- CV32E40X in practice,
-since CV32E40P has no X-interface.
 
 This is a standalone alternative to SCAIE-V: the core RTL is not touched at
 all, only the standard eXtension interface is used.
