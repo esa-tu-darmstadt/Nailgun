@@ -49,8 +49,8 @@ What the glue does
    in the generated ISAX ports (not from the datasheet's ``last stage``).
    Because both ends of CV-X-IF are handshakes, an arbitrarily long ISAX just
    means a longer shadow pipeline -- there is no need for a decoupled writeback
-   path, and CVXIF.yaml declares WrRD ``spawn: false`` so the scheduler never
-   picks one.  A ``_spawn`` port therefore means the ISAX was scheduled
+   path, and CVXIF.yaml gives WrRD no ``latest``, so the scheduler never
+   decouples it.  A ``_spawn`` port therefore means the ISAX was scheduled
    against another datasheet, and is rejected.
 
 5. **Result.**  Every accepted+committed instruction produces exactly one
@@ -279,8 +279,8 @@ def classify_ports(desc: IsaxDesc, ports: list[SvPort]) -> list[ClassifiedPort]:
         if head.endswith("_spawn"):
             raise GlueError(
                 f"ISAX port '{p.name}' is a decoupled (spawn) interface. CVXIF.yaml "
-                "never decouples (`spawn: false`); was the ISAX scheduled against "
-                "another datasheet?")
+                "never decouples WrRD (it has no `latest`); was the ISAX scheduled "
+                "against another datasheet?")
 
         if head in _UNSUPPORTED_HEADS:
             raise GlueError(
