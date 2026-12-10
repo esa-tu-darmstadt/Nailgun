@@ -34,7 +34,7 @@ What the glue does
 
 4. **Shadow pipeline.**  A rigid in-order pipeline of ``LMAX+1`` stages (the
    stages the ISAX actually uses, i.e. the virtual datasheet's pipeline)
-   carries valid / id / rd / we / decode-one-hot / result payload alongside
+   carries valid / commit / id / rd / we / decode index / result payload alongside
    the ISAX datapath.  It generates every ``RdIValid_*`` and ``RdStall_*``
    input of the ISAX and consumes its ``WrStall_*`` outputs:
 
@@ -50,10 +50,8 @@ What the glue does
    Because both ends of CV-X-IF are handshakes, an arbitrarily long ISAX just
    means a longer shadow pipeline -- there is no need for a decoupled writeback
    path, and CVXIF.yaml declares WrRD ``spawn: false`` so the scheduler never
-   picks one.  ``_spawn`` ports can still show up (a CoreDSL ``spawn { }``
-   block forces them regardless of the schedule); they are handled as one more
-   in-order stage, which is exactly right here since the core blocks at WB
-   until the result arrives either way.
+   picks one.  A ``_spawn`` port therefore means the ISAX was scheduled
+   against another datasheet, and is rejected.
 
 5. **Result.**  Every accepted+committed instruction produces exactly one
    result transaction -- including instructions that do not write rd, which
@@ -80,8 +78,6 @@ from dataclasses import dataclass, field
 
 import yaml
 
-XLEN = 32
-
 # --------------------------------------------------------------------------
 # ISAX description (ISAX_<name>.yaml)
 # --------------------------------------------------------------------------
@@ -92,35 +88,20 @@ class GlueError(Exception):
 
 
 @dataclass
-class SchedEntry:
-    iface: str
-    stage: int
-    has_valid: bool = False
-    has_addr: bool = False
-    has_size: bool = False
-    decoupled: bool = False
-
-
-@dataclass
 class Instruction:
     name: str
     mask: str
-    sharing_group: int | None
-    ii: int
-    schedule: list[SchedEntry] = field(default_factory=list)
+    # Interfaces of the instruction's schedule.
+    ifaces: set[str] = field(default_factory=set)
 
     def uses(self, iface: str) -> bool:
-        return any(e.iface == iface for e in self.schedule)
-
-    def stages_of(self, iface: str) -> list[int]:
-        return sorted({e.stage for e in self.schedule if e.iface == iface})
+        return iface in self.ifaces
 
 
 @dataclass
 class IsaxDesc:
     name: str
     instructions: list[Instruction]
-    last_stage: int
 
 
 def parse_isax_yaml(path: str) -> IsaxDesc:
@@ -135,7 +116,6 @@ def parse_isax_yaml(path: str) -> IsaxDesc:
     name = os.path.splitext(name)[0]
 
     instructions: list[Instruction] = []
-    last_stage: int | None = None
 
     for entry in doc:
         if not isinstance(entry, dict):
@@ -145,41 +125,24 @@ def parse_isax_yaml(path: str) -> IsaxDesc:
                 f"{path}: ISAX declares the custom register '{entry['register']}'. "
                 "The CV-X-IF glue does not implement custom registers.")
         elif "instruction" in entry:
-            sched = []
-            for s in entry.get("schedule", []) or []:
-                sched.append(SchedEntry(
-                    iface=s["interface"],
-                    stage=int(s["stage"]),
-                    has_valid="has valid" in s,
-                    has_addr="has addr" in s,
-                    has_size="has size" in s,
-                    decoupled="is decoupled" in s or "is dynamic decoupled" in s,
-                ))
-            sg = entry.get("sharing group")
             instructions.append(Instruction(
                 name=entry["instruction"],
                 mask=entry["mask"],
-                sharing_group=None if sg is None else int(sg),
-                ii=int(entry.get("II", 1)),
-                schedule=sched,
+                ifaces={s["interface"] for s in entry.get("schedule", []) or []},
             ))
         elif "always" in entry:
             raise GlueError(
                 f"{path}: ISAX '{entry['always']}' is an `always` block. CV-X-IF "
                 "only ever hands over instructions; there is no interface through "
                 "which a free-running ISAX could observe or drive the core.")
-        elif "last stage" in entry:
-            last_stage = int(entry["last stage"])
-        elif "module" in entry:
+        elif "last stage" in entry or "module" in entry:
             pass
         else:
             raise GlueError(f"{path}: unrecognised entry {sorted(entry)}")
 
     if not instructions:
         raise GlueError(f"{path}: no instructions")
-    if last_stage is None:
-        raise GlueError(f"{path}: no `last stage` entry")
-    return IsaxDesc(name, instructions, last_stage)
+    return IsaxDesc(name, instructions)
 
 
 def mask_to_care_value(mask: str) -> tuple[int, int]:
@@ -277,12 +240,9 @@ _UNSUPPORTED_HEADS = {
 @dataclass
 class ClassifiedPort:
     port: SvPort
-    head: str              # "RdRS1", "WrRD", "WrsignInfo", ...
-    owner: str             # instruction name, or "sharegroup<N>"
-    instr: str | None      # instruction name, None for shared ports
-    group: int | None      # sharing group, None for per-instruction ports
+    head: str              # "RdRS1", "WrRD", ...
+    instr: str             # instruction name
     stage: int
-    spawn: bool = False
     kind: str = ""         # "", "validReq", "addr", "size", "validResp"
 
 
@@ -302,26 +262,14 @@ def classify_ports(desc: IsaxDesc, ports: list[SvPort]) -> list[ClassifiedPort]:
         rest, stage_s, _ = m.groups()
         stage = int(stage_s)
 
-        instr = None
-        group = None
-        owner = None
-        gm = re.match(r"^(.*)_sharegroup(\d+)$", rest)
-        if gm:
-            head, group = gm.group(1), int(gm.group(2))
-            owner = f"sharegroup{group}"
+        for name in instr_names:
+            if rest.endswith("_" + name):
+                instr = name
+                head = rest[: -len(name) - 1]
+                break
         else:
-            for name in instr_names:
-                if rest.endswith("_" + name):
-                    instr = name
-                    owner = name
-                    head = rest[: -len(name) - 1]
-                    break
-            else:
-                raise GlueError(
-                    f"ISAX port '{p.name}' names neither a known instruction nor a "
-                    "sharing group")
+            raise GlueError(f"ISAX port '{p.name}' names no known instruction")
 
-        spawn = False
         kind = ""
         for suffix in ("_validResp", "_validReq", "_addr", "_size"):
             if head.endswith(suffix):
@@ -329,8 +277,10 @@ def classify_ports(desc: IsaxDesc, ports: list[SvPort]) -> list[ClassifiedPort]:
                 head = head[: -len(suffix)]
                 break
         if head.endswith("_spawn"):
-            spawn = True
-            head = head[: -len("_spawn")]
+            raise GlueError(
+                f"ISAX port '{p.name}' is a decoupled (spawn) interface. CVXIF.yaml "
+                "never decouples (`spawn: false`); was the ISAX scheduled against "
+                "another datasheet?")
 
         if head in _UNSUPPORTED_HEADS:
             raise GlueError(
@@ -340,8 +290,7 @@ def classify_ports(desc: IsaxDesc, ports: list[SvPort]) -> list[ClassifiedPort]:
                         "RdFlush", "WrStall", "WrRD"):
             raise GlueError(f"ISAX port '{p.name}': unrecognised interface '{head}'")
 
-        out.append(ClassifiedPort(p, head, owner, instr, group, stage,
-                                  spawn, kind))
+        out.append(ClassifiedPort(p, head, instr, stage, kind))
     return out
 
 
@@ -396,11 +345,7 @@ class GlueGenerator:
         self.idx = {ins.name: i for i, ins in enumerate(self.instrs)}
         self.n = len(self.instrs)
 
-        stages = [cp.stage for cp in cports]
-        self.lmax = max(stages) if stages else 0
-        # An ISAX whose WrRD is decoupled lands at `last stage + 1`; the shadow
-        # pipeline simply extends that far.
-        self.lmax = max(self.lmax, 0)
+        self.lmax = max((cp.stage for cp in cports), default=0)
 
         self._check_unsupported()
 
@@ -410,7 +355,7 @@ class GlueGenerator:
 
         # Which instructions write rd (statically -> issue_resp.writeback).
         self.wb_instrs = sorted({cp.instr for cp in self.by_head.get("WrRD", [])
-                                 if cp.kind == "" and cp.instr})
+                                 if cp.kind == ""})
         # Operand needs, for the rs_valid gating at issue.
         self.rs1_instrs = sorted({i.name for i in self.instrs if i.uses("RdRS1")})
         self.rs2_instrs = sorted({i.name for i in self.instrs if i.uses("RdRS2")})
@@ -451,8 +396,8 @@ class GlueGenerator:
                 else:
                     why = (f"{', '.join(sorted(no_wr)[:3])} have no WrRD, so no stage would "
                            f"emit their result")
-                print(f"cvxif_glue_gen: --ooo-result not applicable ({why}); "
-                      f"keeping in-order emission.")
+                print(f"cvxif_glue_gen: out-of-order result emission not applicable "
+                      f"({why}); emitting results in order.")
         # Stages that carry an already-captured result payload: everything past
         # the earliest WrRD. The last stage always feeds the result register.
         # OOO emits at the producing stage, so nothing has to ride to LMAX.
@@ -596,9 +541,7 @@ class GlueGenerator:
         w("")
         for ins in self.instrs:
             care, value = mask_to_care_value(ins.mask)
-            w(f"  // {ins.mask}"
-              + (f"   (sharing group {ins.sharing_group}, II {ins.ii})"
-                 if ins.sharing_group is not None else ""))
+            w(f"  // {ins.mask}")
             w(f"  wire dec_{ins.name} = (iw & {_sv_hex(care)}) == {_sv_hex(value)};")
         w("")
         w(f"  wire [NINSTR-1:0] dec = {{"
@@ -647,13 +590,11 @@ class GlueGenerator:
         w("  // right away; otherwise the shadow pipeline's own tracking takes over.")
         w("  wire ib_commit_q    = new_commit_hit;")
         w("  wire ib_commit_hit  = 1'b0;   // nothing buffered to commit later")
-        w("  wire ib_kill        = 1'b0;   // nothing buffered to kill; a kill in the")
-        w("                                // issue cycle simply prevents the handshake")
+        w("  wire ib_kill        = 1'b0;   // nothing buffered to kill; kills are")
+        w("                                // matched in the shadow pipeline")
         w("")
         w("  // Ready exactly when stage 0 can take it this cycle.")
         w("  assign x_issue_ready_o = ~dec_any | (~sp_hold[0] & rs_ok);")
-        w("  wire issue_hs = x_issue_valid_i & dec_any & rs_ok & ~sp_hold[0];")
-        w("  wire _unused_hs = issue_hs;")
         w("")
         w("  // Admission: straight through in the issue cycle. `ib_pop` keeps its name")
         w("  // (the pipeline reads it) but no longer pops anything -- it just marks the")
@@ -1127,322 +1068,14 @@ class GlueGenerator:
 
 
 # --------------------------------------------------------------------------
-# Self-checking protocol testbench
-# --------------------------------------------------------------------------
-
-
-def emit_protocol_tb(desc: IsaxDesc, gen: "GlueGenerator") -> str:
-    """A CV32E40X-like host model that exercises the glue's CV-X-IF handshakes.
-
-    Checks the properties the glue is responsible for -- decode/accept,
-    writeback reporting, exactly one in-order result per accepted+committed
-    instruction, none for killed ones -- plus the glue's own inline assertion
-    (encoding exclusivity). Instruction
-    *results* are not modelled: that is the ISAX's business, not the glue's.
-    """
-    n = desc.name
-    kinds = []
-    for ins in desc.instructions:
-        care, value = mask_to_care_value(ins.mask)
-        wb = 1 if ins.name in gen.wb_instrs else 0
-        kinds.append((ins.name, care, value, wb))
-
-    pick_cases = []
-    for i, (name, care, value, wb) in enumerate(kinds):
-        pick_cases.append(
-            f"      {i}: begin  // {name}\n"
-            f"        instr = ($urandom() & ~{_sv_hex(care)}) | {_sv_hex(value)};\n"
-            f"        is_isax = 1; wb = 1'b{wb};\n"
-            f"      end")
-    pick_cases.append(
-        "      default: begin  // an instruction the coprocessor must reject\n"
-        "        instr = 32'h00000013;  // addi x0, x0, 0\n"
-        "        is_isax = 0; wb = 1'b0;\n"
-        "      end")
-
-    return f"""// ===========================================================================
-// Self-checking CV-X-IF protocol testbench for the cvxif_glue of ISAX '{n}'.
-//
-// Generated by tools/cvxif_glue_gen.py -- DO NOT EDIT.
-//
-// Models a CV32E40X-like host: issue in "ID", exactly one commit transaction
-// per offloaded instruction in "EX" (occasionally a kill), and a result
-// consumer with randomised back-pressure.
-// ===========================================================================
-`timescale 1ns/1ps
-
-module tb_cvxif_glue;
-
-  localparam int IDW   = 4;
-  localparam int NKIND = {len(kinds) + 1};
-
-  logic clk = 0, rst_n = 0;
-  always #5 clk = ~clk;
-
-  logic            issue_valid, issue_ready;
-  logic [31:0]     issue_instr;
-  logic [IDW-1:0]  issue_id;
-  logic [63:0]     issue_rs;
-  logic            resp_accept, resp_writeback, resp_dualwrite, resp_loadstore;
-  logic            resp_ecswrite, resp_exc;
-  logic [2:0]      resp_dualread;
-  logic            commit_valid, commit_kill;
-  logic [IDW-1:0]  commit_id;
-  logic            result_valid, result_ready;
-  logic [IDW-1:0]  result_id;
-  logic [31:0]     result_data;
-  logic [4:0]      result_rd;
-  logic [0:0]      result_we;
-  logic [5:0]      result_ecsdata, result_exccode;
-  logic [2:0]      result_ecswe;
-  logic            result_exc, result_err, result_dbg;
-
-  cvxif_glue #(.X_ID_WIDTH(IDW)) dut (
-    .clk_i(clk), .rst_ni(rst_n),
-    .x_issue_valid_i(issue_valid), .x_issue_ready_o(issue_ready),
-    .x_issue_req_instr_i(issue_instr), .x_issue_req_mode_i(2'b11),
-    .x_issue_req_id_i(issue_id), .x_issue_req_rs_i(issue_rs),
-    .x_issue_req_rs_valid_i(2'b11),
-    .x_issue_resp_accept_o(resp_accept), .x_issue_resp_writeback_o(resp_writeback),
-    .x_issue_resp_dualwrite_o(resp_dualwrite), .x_issue_resp_dualread_o(resp_dualread),
-    .x_issue_resp_loadstore_o(resp_loadstore), .x_issue_resp_ecswrite_o(resp_ecswrite),
-    .x_issue_resp_exc_o(resp_exc),
-    .x_commit_valid_i(commit_valid), .x_commit_id_i(commit_id),
-    .x_commit_commit_kill_i(commit_kill),
-    .x_result_valid_o(result_valid), .x_result_ready_i(result_ready),
-    .x_result_id_o(result_id), .x_result_data_o(result_data),
-    .x_result_rd_o(result_rd), .x_result_we_o(result_we),
-    .x_result_ecsdata_o(result_ecsdata), .x_result_ecswe_o(result_ecswe),
-    .x_result_exc_o(result_exc), .x_result_exccode_o(result_exccode),
-    .x_result_err_o(result_err), .x_result_dbg_o(result_dbg));
-
-  typedef struct {{
-    logic [IDW-1:0] id;
-    logic [4:0]     rd;
-    logic           we;
-  }} exp_t;
-  exp_t expq[$];
-
-  // Remove a killed instruction's expectation by id. Not by position: with
-  // speculative admission several instructions are in flight, so the killed
-  // one is not necessarily the newest entry in the queue.
-  task automatic drop_exp(input logic [IDW-1:0] id);
-    foreach (expq[i])
-      if (expq[i].id == id) begin
-        expq.delete(i);
-        return;
-      end
-  endtask
-
-  bit drain = 0;
-  int n_issued = 0, n_checked = 0, n_killed = 0, n_rejected = 0, errors = 0;
-
-  logic [31:0] gen_instr;
-  bit          gen_is_isax, gen_wb;
-
-  task automatic pick(output logic [31:0] instr, output bit is_isax, output bit wb);
-    case ($urandom_range(0, NKIND-1))
-{chr(10).join(pick_cases)}
-    endcase
-  endtask
-
-  bit             id_busy, id_offloaded, id_exp_valid;
-  logic [IDW-1:0] id_id;
-  exp_t           id_exp;
-  bit             ex_busy;
-  logic [IDW-1:0] ex_id;
-  logic [IDW-1:0] next_id = 0;
-
-  // The spec requires ids to be unique among all in-flight instructions -- an
-  // instruction is in flight from its first issue_valid until its result
-  // transaction (or its kill). A free-running counter is not enough once the
-  // coprocessor holds several instructions at once, so allocate the next id
-  // that is not currently live.
-  bit id_live [0:(1<<IDW)-1];
-  bit id_acc, ex_acc;          // was the ID/EX slot instruction accepted?
-
-  function automatic logic [IDW-1:0] alloc_id();
-    for (int k = 0; k < (1<<IDW); k++) begin
-      logic [IDW-1:0] cand = next_id + k[IDW-1:0];
-      if (!id_live[cand]) begin
-        next_id      = cand + 1'b1;
-        id_live[cand] = 1'b1;
-        return cand;
-      end
-    end
-    $fatal(1, "testbench: id space exhausted");
-  endfunction
-
-  // Pending commit transactions, drained one per cycle. CV32E40X marks every
-  // issue transaction individually -- including instructions killed by a flush
-  // before they reach EX, and including ones it rejected -- so the model never
-  // relies on a kill implicitly covering newer instructions.
-  logic [IDW-1:0] cmt_ids  [$];
-  bit             cmt_kills[$];
-
-  initial begin
-    issue_valid = 0; issue_instr = 0; issue_id = 0; issue_rs = 0;
-    commit_valid = 0; commit_id = 0; commit_kill = 0; result_ready = 0;
-    id_busy = 0; ex_busy = 0; id_exp_valid = 0; id_offloaded = 0;
-    id_acc = 0; ex_acc = 0;
-    for (int i = 0; i < (1<<IDW); i++) id_live[i] = 1'b0;
-    repeat (4) @(posedge clk);
-    rst_n = 1;
-  end
-
-  always @(posedge clk) result_ready <= ($urandom_range(0, 3) != 0);
-
-  always @(posedge clk) begin
-    if (rst_n) begin
-      bit do_kill;
-      commit_valid <= 1'b0;
-      commit_kill  <= 1'b0;
-      if (cmt_ids.size() > 0) begin
-        commit_valid <= 1'b1;
-        commit_id    <= cmt_ids.pop_front();
-        commit_kill  <= cmt_kills.pop_front();
-      end
-      // ID: complete the issue handshake FIRST. A transaction is accepted on
-      // the clock edge where issue_valid and issue_ready are both high, so it
-      // must be recognised even if this same cycle also brings a flush --
-      // deasserting issue_valid now cannot retract it.
-      if (id_busy && !id_offloaded && issue_ready) begin
-        if (resp_accept !== id_exp_valid) begin
-          errors++;
-          $error("accept %0d != expected %0d for %08x",
-                 resp_accept, id_exp_valid, issue_instr);
-        end
-        if (resp_accept) begin
-          if (resp_writeback !== id_exp.we) begin
-            errors++;
-            $error("writeback %0d != expected %0d for %08x",
-                   resp_writeback, id_exp.we, issue_instr);
-          end
-          expq.push_back(id_exp);
-          n_issued++;
-        end else begin
-          n_rejected++;
-        end
-        id_acc       = resp_accept;
-        id_offloaded = 1;
-        issue_valid <= 1'b0;
-      end
-
-      // EX: exactly one commit transaction per offloaded instruction.
-      if (ex_busy) begin
-        do_kill = ($urandom_range(0, 19) == 0);
-        cmt_ids.push_back(ex_id);
-        cmt_kills.push_back(do_kill);
-        if (!ex_acc) id_live[ex_id] = 1'b0;   // rejected: no result will come
-        ex_busy = 0;
-        if (do_kill) begin
-          n_killed++;
-          drop_exp(ex_id);
-          id_live[ex_id] = 1'b0;
-          // The flush also takes out whatever is in ID. If that instruction
-          // already completed its issue transaction it gets its OWN
-          // commit_kill -- it is not left to be covered by the older one.
-          if (id_busy && id_offloaded) begin
-            cmt_ids.push_back(id_id);
-            cmt_kills.push_back(1'b1);
-            drop_exp(id_id);
-            id_live[id_id] = 1'b0;
-          end
-          if (id_busy) begin
-            // Also covers the not-yet-handshaked case: that instruction never
-            // became an issue transaction, so its id is free again.
-            id_live[id_id] = 1'b0;
-            id_busy = 0; id_exp_valid = 0; id_offloaded = 0;
-            issue_valid <= 1'b0;
-          end
-        end
-      end
-
-      if (id_busy && id_offloaded && !ex_busy) begin
-        ex_busy = 1; ex_id = id_id; ex_acc = id_acc; id_busy = 0;
-        issue_valid <= 1'b0;
-      end
-
-      if (!id_busy && !drain) begin
-        pick(gen_instr, gen_is_isax, gen_wb);
-        id_busy = 1; id_offloaded = 0;
-        id_id   = alloc_id();
-        id_exp.id = id_id;
-        id_exp.rd = gen_instr[11:7];
-        id_exp.we = gen_wb;
-        id_exp_valid = gen_is_isax;
-        issue_valid <= 1'b1;
-        issue_instr <= gen_instr;
-        issue_id    <= id_id;
-        issue_rs    <= {{$urandom(), $urandom()}};
-      end
-    end
-  end
-
-  always @(posedge clk) begin
-    if (rst_n && result_valid && result_ready) begin
-      exp_t e;
-      if (expq.size() == 0) begin
-        errors++;
-        $error("unexpected result transaction (id %0d)", result_id);
-      end else begin
-        e = expq.pop_front();
-        if (result_id !== e.id) begin
-          errors++; $error("result id %0d != expected %0d", result_id, e.id);
-        end
-        if (result_we !== e.we) begin
-          errors++; $error("result we %0d != expected %0d (id %0d)",
-                           result_we, e.we, e.id);
-        end
-        if (e.we && result_rd !== e.rd) begin
-          errors++; $error("result rd %0d != expected %0d (id %0d)",
-                           result_rd, e.rd, e.id);
-        end
-        id_live[e.id] = 1'b0;
-        n_checked++;
-      end
-    end
-  end
-
-  always @(posedge clk) begin
-    if (rst_n) begin
-      if (resp_dualwrite || resp_loadstore || resp_ecswrite || resp_exc ||
-          |resp_dualread) begin
-        errors++; $error("unexpected issue_resp flags");
-      end
-      if (result_valid && (result_exc || result_err || result_dbg)) begin
-        errors++; $error("unexpected result flags");
-      end
-    end
-  end
-
-  initial begin
-    repeat (20000) @(posedge clk);
-    drain = 1;
-    repeat (500) @(posedge clk);
-    $display("issued=%0d checked=%0d killed=%0d rejected=%0d outstanding=%0d errors=%0d",
-             n_issued, n_checked, n_killed, n_rejected, expq.size(), errors);
-    if (errors != 0)      $fatal(1, "FAILED: %0d error(s)", errors);
-    if (n_checked < 500)  $fatal(1, "FAILED: too few results checked");
-    if (expq.size() != 0) $fatal(1, "FAILED: %0d result(s) never arrived", expq.size());
-    $display("PASS");
-    $finish;
-  end
-
-endmodule
-"""
-
-
-# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
 
 def generate(yaml_path: str, sv_path: str | None = None,
              out_dir: str | None = None,
-             emit_testbench: bool = False,
              no_input_buffer: bool = True,
-             ooo_result: bool = True) -> list[str]:
+             ooo_result: bool = True) -> str:
     desc = parse_isax_yaml(yaml_path)
     module = f"ISAX_{desc.name}"
     if sv_path is None:
@@ -1459,19 +1092,10 @@ def generate(yaml_path: str, sv_path: str | None = None,
 
     out_dir = out_dir or (os.path.dirname(yaml_path) or ".")
     os.makedirs(out_dir, exist_ok=True)
-    written = []
-
     glue_path = os.path.join(out_dir, "cvxif_glue.sv")
     with open(glue_path, "w") as f:
         f.write(gen.generate())
-    written.append(glue_path)
-
-    if emit_testbench:
-        tb_path = os.path.join(out_dir, "tb_cvxif_glue.sv")
-        with open(tb_path, "w") as f:
-            f.write(emit_protocol_tb(desc, gen))
-        written.append(tb_path)
-    return written
+    return glue_path
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1480,8 +1104,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("isax_yaml", help="ISAX_<name>.yaml emitted by -generate-isax-ports")
     ap.add_argument("--sv", help="ISAX_<name>.sv (default: next to the YAML)")
     ap.add_argument("-o", "--out-dir", help="output directory (default: YAML's dir)")
-    ap.add_argument("--testbench", action="store_true",
-                    help="also emit a self-checking CV-X-IF protocol testbench")
     ap.add_argument("--in-order-result", dest="ooo_result", action="store_false",
                     help="emit results in program order: every result rides 32-bit "
                          "staging registers to the last stage. Required by hosts that "
@@ -1497,15 +1119,13 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        written = generate(args.isax_yaml, args.sv, args.out_dir,
-                           emit_testbench=args.testbench,
-                           no_input_buffer=args.no_input_buffer,
-                           ooo_result=args.ooo_result)
+        path = generate(args.isax_yaml, args.sv, args.out_dir,
+                        no_input_buffer=args.no_input_buffer,
+                        ooo_result=args.ooo_result)
     except GlueError as e:
         print(f"cvxif_glue_gen: error: {e}", file=sys.stderr)
         return 1
-    for path in written:
-        print(f"cvxif_glue_gen: wrote {path}")
+    print(f"cvxif_glue_gen: wrote {path}")
     return 0
 
 

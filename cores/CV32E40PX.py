@@ -62,7 +62,7 @@ class CV32E40PXSupport(CVXIFCoreSupport):
 
     def get_core_patches(self) -> list[str]:
         # Two core-side XIF bugs in upstream x-heep/cv32e40px (both in the
-        # result path; see the patch headers and docs/cvxif.md):
+        # result path; see the patch headers):
         #  - the coprocessor result overwrote the core's own ALU-port write in
         #    the same cycle (wb_contention only feeds a performance counter);
         #  - a result that was presented but refused was treated as handed over.

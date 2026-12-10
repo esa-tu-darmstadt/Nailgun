@@ -114,8 +114,7 @@ EXTRA_ARGS+=-Wno-WIDTHEXPAND -Wno-LITENDIAN -Wno-WIDTHTRUNC -Wno-BLKANDNBLK
         # The upstream manifest lists the same simulation-only RVFI files as
         # the SCAIE-V fork's (unsynthesizable: `parameter string` in
         # cv32e40x_rvfi_sim_trace.sv). No maketop top / scaiev wrapper here,
-        # so only the source filter applies (markers as in cores/CV32E40_.py;
-        # duplicated because cores modules load by file path, not as a package).
+        # so only the source filter applies.
         markers = ("cv32e40x_rvfi", "cv32e40x_wrapper.sv")
         kept = [s for s in core_srcs if not any(m in s for m in markers)]
         if len(kept) != len(core_srcs):

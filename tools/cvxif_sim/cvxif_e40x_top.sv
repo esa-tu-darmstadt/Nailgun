@@ -3,8 +3,8 @@
 // Builds against pristine upstream openhwgroup/cv32e40x (deps/cv32e40x), not
 // the SCAIE-V fork: the ISAX reaches the core only through the standard
 // cv32e40x_if_xif eXtension interface, and the core has no SCAIE-V hooks at
-// all. The only core change is core_patches/cv32e40x_xif_sticky_issue_resp.patch,
-// which resolves upstream's own `TODO:XIF` in the ID stage.
+// all. The core changes are the two XIF fixes in core_patches/
+// (cv32e40x_xif_sticky_issue_resp.patch, cv32e40x_xif_result_ready_wb.patch).
 module top
   import cv32e40x_pkg::*;
 #(

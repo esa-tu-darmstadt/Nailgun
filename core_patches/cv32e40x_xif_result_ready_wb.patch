@@ -8,9 +8,8 @@
 # xif_waiting held forever (the coprocessor had delivered, the core waited for
 # a second result) and the parked store re-issued its transaction endlessly.
 #
-# Needs a memory whose response takes more than one cycle, so the zero-latency
-# memory of tools/cvxif_sim/tb_e40x.sv never showed it; the cocotb flow's
-# OBI->AXI4 adapter does (custom_tbs/sbox.cpp: four dependent offloads, then
+# Needs a memory whose response takes more than one cycle, such as the cocotb
+# flow's OBI->AXI4 adapter (custom_tbs/sbox.cpp: four dependent offloads, then
 # stores). Inert when X_EXT=0. Present in pristine upstream master d952cd63.
 #
 --- a/rtl/cv32e40x_wb_stage.sv	2026-09-18 15:06:43.241595337 +0200

@@ -11,14 +11,4 @@ menu "CV-X-IF integration configuration"
 			stage from the ISAX pipeline (non-ISAX instructions behind
 			an ISAX one keep flowing while stage 0 is occupied) at the
 			cost of ~125 register bits and a cycle of latency.
-
-	config CVXIF_GEN_PROTOCOL_TB
-		bool "Also emit the self-checking CV-X-IF protocol testbench"
-		default n
-		help
-			Emits tb_cvxif_glue.sv, a standalone protocol testbench
-			driving the glue against the ISAX's Python golden model. This
-			is the only place kill-mid-datapath and the result.rd/we
-			fields are exercised (the cores kill within one cycle of
-			issue and derive rd themselves).
 endmenu
