@@ -14,9 +14,9 @@
 #   - PR #891 "Fixed XIF Control Signals for Sticky Accept/Reject" -- open
 #     since 2023-07-17, proposes the same fix, never merged
 #
-# Reproduced by tools/cvxif_sim (ANTDOTP): its custom-register interlock
-# back-pressures the coprocessor, which keeps ID stalled, so every offloaded
-# instruction after the first in a burst silently lost its result.
+# Triggered whenever the coprocessor back-pressures the issue interface and
+# keeps ID stalled: every offloaded instruction after the first in a burst
+# silently loses its result.
 #
 # Applies to deps/cv32e40x (pristine upstream). Inert when X_EXT = 0.
 #

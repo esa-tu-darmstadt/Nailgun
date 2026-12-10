@@ -382,11 +382,10 @@ cores = [
     ("VEX_5S",            CoreFeature.STANDARD | CoreFeature.MultiContext | CoreFeature.MultiReadWrite | CoreFeature.MultiLoadStore, 2.0),
     ("CV32E40X",          CoreFeature.BASE,                                                                                          2.0),
     # Pristine cores with the ISAX attached over CV-X-IF (cvxif.py). The interface cannot express
-    # RdPC, memory access, control flow, `always` blocks or decoupled writeback. Custom registers work
-    # on the two CV32E40 cores (ANTDOTP); on CVA6 they are unsafe: commit_kill is hardwired to 0, so
-    # an ISAX instruction behind a trapping one executes twice.
-    ("CV32E40X_UPSTREAM", CoreFeature.CustomRegs,                                                                                    2.0),
-    ("CV32E40PX",         CoreFeature.CustomRegs,                                                                                    2.0),
+    # RdPC, memory access, control flow, `always` blocks or decoupled writeback, and the glue does
+    # not implement custom registers.
+    ("CV32E40X_UPSTREAM", CoreFeature.NONE,                                                                                          2.0),
+    ("CV32E40PX",         CoreFeature.NONE,                                                                                          2.0),
     ("CVA6_UPSTREAM",     CoreFeature.NONE,                                                                                          1.0),
 ]
 

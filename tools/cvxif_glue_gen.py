@@ -23,8 +23,8 @@ What the glue does
 3. **Commit gate.**  The buffered instruction is admitted into the ISAX
    pipeline only after the core marked it non-speculative
    (``commit_valid && !commit_kill``).  Nothing inside the ISAX is therefore
-   ever speculative, which is why ``RdFlush`` can be tied to 0 and custom
-   registers need no rollback.  A ``commit_kill`` for the buffered
+   ever speculative, which is why ``RdFlush`` can be tied to 0.  A
+   ``commit_kill`` for the buffered
    instruction -- or for any older one, which per spec kills all newer
    instructions too -- drops the buffer entry.
 
@@ -55,17 +55,11 @@ What the glue does
    result transaction -- including instructions that do not write rd, which
    the interface requires to report back with ``we = 0``.
 
-6. **Custom registers.**  ISAX-private register files live in the glue,
-   including their initializers.  A conservative admission interlock keeps
-   accesses ordered: an instruction touching register R is not admitted while
-   an older in-flight instruction still has a pending access to R.  Because
-   the pipeline is rigid and in-order, that is sufficient -- no forwarding
-   network and no per-stage scoreboard are needed.
-
 Not supported (see the datasheet header for the reasoning): ``RdPC``/``WrPC``,
 ``RdRD``, ``RdMem``/``WrMem``, ``RdX``/``WrX``, ``MultiRdMem``/``MultiWrMem``,
-``always`` blocks, and data-dependent ``WrRD`` valid.  Each is reported with a
-diagnostic instead of being silently mis-generated.
+``always`` blocks, data-dependent ``WrRD`` valid, and custom registers.  The
+glue has no architectural state, so a killed instruction is simply dropped.
+Each is reported with a diagnostic instead of being silently mis-generated.
 
 Usage
 -----
@@ -120,30 +114,10 @@ class Instruction:
 
 
 @dataclass
-class CustReg:
-    name: str
-    width: int
-    elements: int
-    read_only: bool = False
-    initializer: list[int] | None = None
-
-    @property
-    def addr_bits(self) -> int:
-        return max(1, (self.elements - 1).bit_length())
-
-
-@dataclass
 class IsaxDesc:
     name: str
     instructions: list[Instruction]
-    registers: list[CustReg]
     last_stage: int
-
-    def reg(self, name: str) -> CustReg | None:
-        for r in self.registers:
-            if r.name == name:
-                return r
-        return None
 
 
 def parse_isax_yaml(path: str) -> IsaxDesc:
@@ -158,20 +132,15 @@ def parse_isax_yaml(path: str) -> IsaxDesc:
     name = os.path.splitext(name)[0]
 
     instructions: list[Instruction] = []
-    registers: list[CustReg] = []
     last_stage: int | None = None
 
     for entry in doc:
         if not isinstance(entry, dict):
             raise GlueError(f"{path}: unexpected list element {entry!r}")
         if "register" in entry:
-            registers.append(CustReg(
-                name=entry["register"],
-                width=int(entry["width"]),
-                elements=int(entry.get("elements", 1)),
-                read_only=bool(entry.get("read only", False)),
-                initializer=entry.get("initializer"),
-            ))
+            raise GlueError(
+                f"{path}: ISAX declares the custom register '{entry['register']}'. "
+                "The CV-X-IF glue does not implement custom registers.")
         elif "instruction" in entry:
             sched = []
             for s in entry.get("schedule", []) or []:
@@ -207,7 +176,7 @@ def parse_isax_yaml(path: str) -> IsaxDesc:
         raise GlueError(f"{path}: no instructions")
     if last_stage is None:
         raise GlueError(f"{path}: no `last stage` entry")
-    return IsaxDesc(name, instructions, registers, last_stage)
+    return IsaxDesc(name, instructions, last_stage)
 
 
 def mask_to_care_value(mask: str) -> tuple[int, int]:
@@ -312,12 +281,10 @@ class ClassifiedPort:
     stage: int
     spawn: bool = False
     kind: str = ""         # "", "validReq", "addr", "size", "validResp"
-    reg: str | None = None  # custom register name for Rd<R>/Wr<R> ports
 
 
 def classify_ports(desc: IsaxDesc, ports: list[SvPort]) -> list[ClassifiedPort]:
     instr_names = sorted((i.name for i in desc.instructions), key=len, reverse=True)
-    reg_names = sorted((r.name for r in desc.registers), key=len, reverse=True)
     out: list[ClassifiedPort] = []
 
     for p in ports:
@@ -362,24 +329,16 @@ def classify_ports(desc: IsaxDesc, ports: list[SvPort]) -> list[ClassifiedPort]:
             spawn = True
             head = head[: -len("_spawn")]
 
-        reg = None
-        if head not in ("RdInstr", "RdRS1", "RdRS2", "RdIValid", "RdStall",
-                        "RdFlush", "WrStall", "WrRD"):
-            for rn in reg_names:
-                if head == "Rd" + rn or head == "Wr" + rn:
-                    reg = rn
-                    break
-
-        if reg is None and head in _UNSUPPORTED_HEADS:
+        if head in _UNSUPPORTED_HEADS:
             raise GlueError(
                 f"ISAX port '{p.name}' requests the '{head}' interface, which the "
                 f"CV-X-IF glue cannot provide: {_UNSUPPORTED_HEADS[head]}.")
-        if reg is None and head not in ("RdInstr", "RdRS1", "RdRS2", "RdIValid",
-                                        "RdStall", "RdFlush", "WrStall", "WrRD"):
+        if head not in ("RdInstr", "RdRS1", "RdRS2", "RdIValid", "RdStall",
+                        "RdFlush", "WrStall", "WrRD"):
             raise GlueError(f"ISAX port '{p.name}': unrecognised interface '{head}'")
 
         out.append(ClassifiedPort(p, head, owner, instr, group, stage,
-                                  spawn, kind, reg))
+                                  spawn, kind))
     return out
 
 
@@ -429,15 +388,12 @@ class GlueGenerator:
         # Speculative admission: start executing at the issue handshake instead
         # of waiting for the commit, and hold the *result* until the commit
         # arrives. CV-X-IF forbids only speculative result transactions, not
-        # speculative execution. Requires the ISAX to have no architectural
-        # state, since a killed instruction is simply dropped -- there is no
-        # rollback.
+        # speculative execution. Sound because the ISAX has no architectural
+        # state: a killed instruction is simply dropped.
         # Speculative admission is the DEFAULT: it is both faster (~2.4-2.5x offload
-        # throughput) and smaller (no commit-gated input buffer). Custom registers are the
-        # one case it cannot serve -- a killed entry is dropped and there is no rollback --
-        # so an ISAX that has them falls back to commit-gated admission automatically
-        # rather than failing. `--non-speculative` forces the fallback for everyone else.
-        self.speculative = speculative and not desc.registers
+        # throughput) and smaller (no commit-gated input buffer). `--non-speculative`
+        # forces commit-gated admission.
+        self.speculative = speculative
         # Bypassing the input buffer only works when admission does NOT wait for the
         # commit: in the commit-gated build the buffer IS the wait, and dropping it would
         # hold issue_ready low for the whole issue->commit window, pinning the core's ID
@@ -448,11 +404,6 @@ class GlueGenerator:
         if no_input_buffer and not self.speculative:
             print("cvxif_glue_gen: --no-input-buffer needs speculative admission "
                   "(the buffer is the commit-wait in the commit-gated build); keeping it.")
-        if speculative and desc.registers:
-            print(f"cvxif_glue_gen: '{desc.name}' has {len(desc.registers)} custom register(s) "
-                  f"({', '.join(r.name for r in desc.registers)}) -- falling back to "
-                  f"commit-gated admission (their writes would be speculative with no way "
-                  f"to roll them back on a commit_kill). Pass --non-speculative to silence.")
 
         self.instrs = desc.instructions
         self.idx = {ins.name: i for i, ins in enumerate(self.instrs)}
@@ -489,12 +440,11 @@ class GlueGenerator:
         # never fire. Checked here rather than assumed.
         #
         # And only if EVERY instruction has a WrRD: the result bids are built from the WrRD
-        # stages, so an instruction without one (it only writes custom registers, or has no
-        # architectural effect at all) would never produce its result transaction. CV-X-IF
-        # requires one per accepted+committed instruction, and CV32E40X waits for it in WB
-        # regardless of issue_resp.writeback -- ANTDOTP's SETUP hung that core on its first
-        # offload. (CV32E40PX only tracks pending writebacks, which hid it there.) The
-        # in-order emitter hands every instruction's result over at LMAX, we = 0 included.
+        # stages, so an instruction without one would never produce its result
+        # transaction. CV-X-IF requires one per accepted+committed instruction, and
+        # CV32E40X waits for it in WB regardless of issue_resp.writeback (CV32E40PX only
+        # tracks pending writebacks). The in-order emitter hands every instruction's
+        # result over at LMAX, we = 0 included.
         self.ooo_result = ooo_result
         if ooo_result:
             last_wr, last_obs = {}, {}
@@ -531,8 +481,6 @@ class GlueGenerator:
             if st:
                 self.max_stage_of[head] = max(st)
 
-        self._collect_custreg_accesses()
-
     # ---- validation ----------------------------------------------------
 
     def _check_unsupported(self) -> None:
@@ -544,59 +492,6 @@ class GlueGenerator:
                     "issue_resp.writeback reported at decode time, so a "
                     "data-dependent writeback cannot be expressed. Make the "
                     "instruction write rd unconditionally.")
-
-    def _collect_custreg_accesses(self) -> None:
-        """Per custom register: read/write ports and the admission interlock set."""
-        self.cr_reads: dict[str, list[ClassifiedPort]] = {}
-        self.cr_writes: dict[str, list[ClassifiedPort]] = {}
-        self.cr_rd_addr: dict[tuple[str, str, int], ClassifiedPort] = {}
-        self.cr_wr_addr: dict[tuple[str, str], ClassifiedPort] = {}
-        self.cr_wr_valid: dict[tuple[str, str, int], ClassifiedPort] = {}
-        self.cr_unused: list[ClassifiedPort] = []
-
-        for cp in self.cports:
-            if cp.reg is None:
-                continue
-            is_read = cp.head == "Rd" + cp.reg
-            if is_read:
-                if cp.kind == "":
-                    self.cr_reads.setdefault(cp.reg, []).append(cp)
-                elif cp.kind == "addr":
-                    self.cr_rd_addr[(cp.reg, cp.instr, cp.stage)] = cp
-                elif cp.kind == "validReq":
-                    self.cr_unused.append(cp)
-                else:
-                    raise GlueError(f"'{cp.port.name}': unsupported custom-register "
-                                    f"read sub-port '{cp.kind}'")
-            else:
-                if cp.kind == "":
-                    self.cr_writes.setdefault(cp.reg, []).append(cp)
-                elif cp.kind == "addr":
-                    self.cr_wr_addr[(cp.reg, cp.instr)] = cp
-                elif cp.kind == "validReq":
-                    self.cr_wr_valid[(cp.reg, cp.instr, cp.stage)] = cp
-                else:
-                    raise GlueError(f"'{cp.port.name}': unsupported custom-register "
-                                    f"write sub-port '{cp.kind}'")
-
-        # (instruction, stage) accesses per register, for the interlock.
-        self.cr_access: dict[str, list[tuple[str, int]]] = {}
-        # Stages for which the custom-register logic needs an internal
-        # instruction-valid vector (write enables + interlock terms).
-        self.iv_stages: set[int] = set()
-        for r in self.desc.registers:
-            reg = r.name
-            if r.read_only:
-                # A ROM never changes, so no access to it can conflict.
-                self.cr_access[reg] = []
-                continue
-            acc = [(cp.instr, cp.stage) for cp in self.cr_reads.get(reg, [])]
-            acc += [(cp.instr, cp.stage) for cp in self.cr_writes.get(reg, [])]
-            acc = sorted(set(a for a in acc if a[0]))
-            self.cr_access[reg] = acc
-            self.iv_stages.update(cp.stage for cp in self.cr_writes.get(reg, []))
-            self.iv_stages.update(s for s in range(self.lmax)
-                                  if any(a > s for (_, a) in acc))
 
     # ---- emission ------------------------------------------------------
 
@@ -610,7 +505,6 @@ class GlueGenerator:
         # references inside a module, Genus' read_hdl (VLOGPT-20) does not.
         w.section("Cross-section wires (defined in their own sections below)")
         w("  wire            ib_pop;")
-        w("  wire            ib_block;")
         w("  wire [LMAX:0]   sp_hold;")
         w("  wire            out_stall;")
         self._issue(w)
@@ -622,7 +516,6 @@ class GlueGenerator:
         self._stalls(w)
         self._pipeline(w)
         self._operand_staging(w)
-        self._custom_registers(w)
         self._result(w)
         self._isax_instance(w)
         self._assertions(w)
@@ -643,7 +536,6 @@ class GlueGenerator:
         w(f"// Admission              : "
           f"{'speculative (at issue, result held until commit)' if self.speculative else 'commit-gated'}")
         w(f"// Instructions           : {len(self.instrs)}")
-        w(f"// Custom registers       : {len(self.desc.registers)}")
         w("//")
         w("// Instructions are admitted into the ISAX pipeline only after the core")
         w("// marked them non-speculative (commit_kill = 0), so nothing inside the")
@@ -759,7 +651,6 @@ class GlueGenerator:
         w("  wire [X_ID_WIDTH-1:0] ib_id_q     = x_issue_req_id_i;")
         w("  wire [4:0]            ib_rd_q     = iw[11:7];")
         w("  wire                  ib_we_q     = dec_wb;")
-        w("  wire [NINSTR-1:0]     ib_dec_q    = dec;")
         w("  wire [IDXW-1:0]       ib_idx_q    = dec_idx;")
         for head, sig, src in (("RdInstr", "ib_instr_q", "iw"),
                                ("RdRS1", "ib_rs1_q", "issue_rs1"),
@@ -775,14 +666,14 @@ class GlueGenerator:
         w("                                // issue cycle simply prevents the handshake")
         w("")
         w("  // Ready exactly when stage 0 can take it this cycle.")
-        w("  assign x_issue_ready_o = ~dec_any | (~sp_hold[0] & rs_ok & ~ib_block);")
-        w("  wire issue_hs = x_issue_valid_i & dec_any & rs_ok & ~sp_hold[0] & ~ib_block;")
+        w("  assign x_issue_ready_o = ~dec_any | (~sp_hold[0] & rs_ok);")
+        w("  wire issue_hs = x_issue_valid_i & dec_any & rs_ok & ~sp_hold[0];")
         w("  wire _unused_hs = issue_hs;")
         w("")
         w("  // Admission: straight through in the issue cycle. `ib_pop` keeps its name")
         w("  // (the pipeline reads it) but no longer pops anything -- it just marks the")
         w("  // cycle in which the instruction is taken.")
-        w("  wire ib_go  = ib_valid_q & ~ib_block & ~ib_kill;")
+        w("  wire ib_go  = ib_valid_q & ~ib_kill;")
         w("  assign ib_pop = ib_go & ~sp_hold[0];")
         w("")
 
@@ -823,7 +714,6 @@ class GlueGenerator:
         w("  logic [X_ID_WIDTH-1:0] ib_id_q;")
         w("  logic [4:0]            ib_rd_q;")
         w("  logic                  ib_we_q;")
-        w("  logic [NINSTR-1:0]     ib_dec_q;")
         w("  logic [IDXW-1:0]       ib_idx_q;")
         for head, sig in (("RdInstr", "ib_instr_q"), ("RdRS1", "ib_rs1_q"),
                           ("RdRS2", "ib_rs2_q")):
@@ -888,7 +778,6 @@ class GlueGenerator:
         w("      ib_id_q     <= x_issue_req_id_i;")
         w("      ib_rd_q     <= iw[11:7];")
         w("      ib_we_q     <= dec_wb;")
-        w("      ib_dec_q    <= dec;")
         w("      ib_idx_q    <= dec_idx;")
         for head, sig, src in (("RdInstr", "ib_instr_q", "iw"),
                                ("RdRS1", "ib_rs1_q", "issue_rs1"),
@@ -911,9 +800,9 @@ class GlueGenerator:
             w("  // ib_go requires ib_commit_q and ib_kill requires ~ib_commit_q, so")
             w("  // the two are mutually exclusive. Admitting on the same cycle as a")
             w("  // kill would leave the entry in the pipeline with no commit coming.")
-            w("  wire ib_go  = ib_valid_q & ~ib_block & ~ib_kill;")
+            w("  wire ib_go  = ib_valid_q & ~ib_kill;")
         else:
-            w("  wire ib_go  = ib_valid_q & ib_commit_q & ~ib_block;")
+            w("  wire ib_go  = ib_valid_q & ib_commit_q;")
         w("  assign ib_pop = ib_go & ~sp_hold[0];")
 
     def _ooo_arb_decl(self, w: SvWriter) -> None:
@@ -1075,18 +964,6 @@ class GlueGenerator:
         for cp in sorted(self.by_head.get("RdIValid", []), key=lambda c: c.port.name):
             w(f"  wire {cp.port.name}_w = sp_valid_q[{cp.stage}] "
               f"& (sp_idx_q[{cp.stage}] == IDXW'({self.idx[cp.instr]}));")
-        if self.iv_stages:
-            w("")
-            w("  // Internal instruction-valid, also for stages the ISAX does not")
-            w("  // observe -- the custom-register write enables and the admission")
-            w("  // interlock are built from these. Kept full-width for readability;")
-            w("  // only the bits of instructions touching a register are consumed.")
-            w("  /* verilator lint_off UNUSEDSIGNAL */")
-            for s in sorted(self.iv_stages):
-                # one decoder per stage that needs the full vector, instead of carrying it
-                w(f"  wire [NINSTR-1:0] iv_{s} = "
-                  f"sp_valid_q[{s}] ? (NINSTR'(1) << sp_idx_q[{s}]) : NINSTR'(0);")
-            w("  /* verilator lint_on UNUSEDSIGNAL */")
 
     def _operand_staging(self, w: SvWriter) -> None:
         heads = [h for h in ("RdRS1", "RdRS2", "RdInstr") if h in self.max_stage_of]
@@ -1109,161 +986,6 @@ class GlueGenerator:
             w("  end")
             for cp in sorted(self.by_head.get(head, []), key=lambda c: c.port.name):
                 w(f"  wire [31:0] {cp.port.name}_w = {sig[head]}_q[{cp.stage}];")
-
-    def _custom_registers(self, w: SvWriter) -> None:
-        if not self.desc.registers:
-            w("")
-            w("  assign ib_block = 1'b0;  // no custom registers, nothing to interlock")
-            return
-
-        w.section("ISAX-private custom registers")
-        w("  // The register files live here, not in the ISAX. Admission is interlocked:")
-        w("  // an instruction touching register R is not admitted while an older")
-        w("  // in-flight instruction still has a pending access to R. With a rigid")
-        w("  // in-order pipeline that alone orders all accesses correctly -- no")
-        w("  // forwarding network and no per-stage scoreboard needed.")
-
-        block_terms = []
-        for reg in self.desc.registers:
-            r = reg.name
-            w("")
-            w(f"  // ---- register {r} ({reg.width} bit x {reg.elements}"
-              + (", read only" if reg.read_only else "") + ") ----")
-
-            init = reg.initializer or []
-            writes = sorted(self.cr_writes.get(r, []), key=lambda c: c.port.name)
-            if reg.read_only and writes:
-                raise GlueError(f"custom register '{r}' is declared read-only but the "
-                                f"ISAX drives {writes[0].port.name}")
-
-            if reg.read_only:
-                # A ROM: constant, so it needs neither flops nor an interlock
-                # (its value cannot change under an in-flight instruction).
-                self._emit_rom(w, reg, init)
-                continue
-
-            single = reg.elements == 1
-            if single:
-                w(f"  logic [{reg.width - 1}:0] cr_{r}_q;")
-            else:
-                w(f"  logic [{reg.width - 1}:0] cr_{r}_q [0:{reg.elements - 1}];")
-
-            # --- write ports ------------------------------------------------
-            wr_infos = []
-            for cp in writes:
-                en_terms = [f"iv_{cp.stage}[{self.idx[cp.instr]}]",
-                            f"~sp_hold[{cp.stage}]"]
-                vld = self.cr_wr_valid.get((r, cp.instr, cp.stage))
-                if vld is not None:
-                    en_terms.append(f"{vld.port.name}_w")
-                en = f"cr_we_{r}_{cp.instr}_{cp.stage}"
-                w(f"  wire {en} = " + " & ".join(en_terms) + ";")
-                addr_expr = None
-                if not single:
-                    ap = self.cr_wr_addr.get((r, cp.instr))
-                    if ap is None:
-                        raise GlueError(
-                            f"custom register '{r}' has {reg.elements} elements but "
-                            f"instruction '{cp.instr}' provides no write address port")
-                    addr_expr = self._staged_addr(w, ap, cp.stage, reg)
-                wr_infos.append((en, cp, addr_expr))
-
-            # --- state ------------------------------------------------------
-            w("  always_ff @(posedge clk_i or negedge rst_ni) begin")
-            w("    if (!rst_ni) begin")
-            if single:
-                v = init[0] if init else 0
-                w(f"      cr_{r}_q <= {reg.width}'d{v};")
-            else:
-                for e in range(reg.elements):
-                    v = init[e] if e < len(init) else 0
-                    w(f"      cr_{r}_q[{e}] <= {reg.width}'d{v};")
-            w("    end else begin")
-            if not wr_infos:
-                w("      // read-only: no write ports")
-            for en, cp, addr_expr in wr_infos:
-                tgt = f"cr_{r}_q" if single else f"cr_{r}_q[{addr_expr}]"
-                w(f"      if ({en}) {tgt} <= {cp.port.name}_w;")
-            w("    end")
-            w("  end")
-
-            # --- read ports -------------------------------------------------
-            for cp in sorted(self.cr_reads.get(r, []), key=lambda c: c.port.name):
-                if single:
-                    w(f"  wire [{reg.width - 1}:0] {cp.port.name}_w = cr_{r}_q;")
-                else:
-                    ap = self.cr_rd_addr.get((r, cp.instr, cp.stage))
-                    if ap is None:
-                        raise GlueError(
-                            f"custom register '{r}' has {reg.elements} elements but "
-                            f"'{cp.port.name}' comes without a read address port")
-                    w(f"  wire [{reg.width - 1}:0] {cp.port.name}_w = "
-                      f"cr_{r}_q[{ap.port.name}_w];")
-
-            # --- interlock --------------------------------------------------
-            acc = self.cr_access.get(r, [])
-            busy_terms = []
-            for s in range(self.lmax):
-                later = sorted({i for (i, a) in acc if a > s})
-                if later:
-                    busy_terms.append("(" + " | ".join(
-                        f"iv_{s}[{self.idx[i]}]" for i in later) + ")")
-            touch = sorted({i for (i, _) in acc})
-            if busy_terms and touch:
-                w(f"  wire cr_busy_{r}  = " + " | ".join(busy_terms) + ";")
-                w(f"  wire cr_touch_{r} = " + " | ".join(
-                    f"ib_dec_q[{self.idx[i]}]" for i in touch) + ";")
-                block_terms.append(f"(cr_touch_{r} & cr_busy_{r})")
-            else:
-                w(f"  // {r}: every access happens in stage 0 -- no interlock needed.")
-
-        w("")
-        w("  assign ib_block = " + _or_terms(block_terms) + ";")
-
-    def _emit_rom(self, w: SvWriter, reg: CustReg, init: list[int]) -> None:
-        """A read-only custom register: a constant, not a bank of flops."""
-        r = reg.name
-        vals = [init[e] if e < len(init) else 0 for e in range(reg.elements)]
-        if reg.elements == 1:
-            w(f"  localparam logic [{reg.width - 1}:0] CR_{r}_ROM = "
-              f"{reg.width}'d{vals[0]};")
-        else:
-            w(f"  localparam logic [{reg.width - 1}:0] CR_{r}_ROM [0:{reg.elements - 1}]"
-              " = '{")
-            items = [f"{reg.width}'d{v}" for v in vals]
-            for i in range(0, len(items), 6):
-                row = ", ".join(items[i:i + 6])
-                w(f"    {row}" + ("," if i + 6 < len(items) else ""))
-            w("  };")
-        for cp in sorted(self.cr_reads.get(r, []), key=lambda c: c.port.name):
-            if reg.elements == 1:
-                w(f"  wire [{reg.width - 1}:0] {cp.port.name}_w = CR_{r}_ROM;")
-            else:
-                ap = self.cr_rd_addr.get((r, cp.instr, cp.stage))
-                if ap is None:
-                    raise GlueError(
-                        f"custom register '{r}' has {reg.elements} elements but "
-                        f"'{cp.port.name}' comes without a read address port")
-                w(f"  wire [{reg.width - 1}:0] {cp.port.name}_w = "
-                  f"CR_{r}_ROM[{ap.port.name}_w];")
-
-    def _staged_addr(self, w: SvWriter, addr_port: ClassifiedPort,
-                     data_stage: int, reg: CustReg) -> str:
-        """Pipeline a write address from its own stage to the data stage."""
-        if addr_port.stage > data_stage:
-            raise GlueError(
-                f"'{addr_port.port.name}' is scheduled after its data port "
-                f"(stage {addr_port.stage} > {data_stage})")
-        if addr_port.stage == data_stage:
-            return f"{addr_port.port.name}_w"
-        base = f"cra_{reg.name}_{addr_port.instr}"
-        w(f"  logic [{reg.addr_bits - 1}:0] {base}_q [{addr_port.stage}:{data_stage - 1}];")
-        w("  always_ff @(posedge clk_i) begin")
-        for s in range(addr_port.stage, data_stage):
-            rhs = f"{addr_port.port.name}_w" if s == addr_port.stage else f"{base}_q[{s - 1}]"
-            w(f"    if (!sp_hold[{s}]) {base}_q[{s}] <= {rhs};")
-        w("  end")
-        return f"{base}_q[{data_stage - 1}]"
 
     def _result_ooo(self, w: SvWriter) -> None:
         """Out-of-order result emission: each WrRD stage bids for the single result port.
@@ -1399,22 +1121,13 @@ class GlueGenerator:
     def _isax_output_wires(self, w: SvWriter) -> None:
         w.section("ISAX outputs")
         # One wire per ISAX output, declared BEFORE any section that reads them
-        # (Genus rejects forward references). Custom-register read requests have
-        # no effect on a plain register file, so those are deliberately left
-        # dangling.
-        ignored = {cp.port.name for cp in self.cr_unused}
+        # (Genus rejects forward references).
         for cp in self.cports:
             if cp.port.direction != "output":
                 continue
             width = cp.port.width
             decl = "wire" + (f" [{width - 1}:0]" if width > 1 else "")
-            if cp.port.name in ignored:
-                w("  /* verilator lint_off UNUSEDSIGNAL */")
-                w(f"  {decl} {cp.port.name}_w;  // read request: no effect on a "
-                  "register file")
-                w("  /* verilator lint_on UNUSEDSIGNAL */")
-            else:
-                w(f"  {decl} {cp.port.name}_w;")
+            w(f"  {decl} {cp.port.name}_w;")
 
     def _isax_instance(self, w: SvWriter) -> None:
         w.section("ISAX instance")
@@ -1453,17 +1166,6 @@ class GlueGenerator:
         w("      if (x_issue_valid_i && !$onehot0(dec))")
         w("        $error(\"cvxif_glue: instruction %08x matches several ISAX "
           "encodings\", iw);")
-        for reg in self.desc.registers:
-            writes = sorted(self.cr_writes.get(reg.name, []), key=lambda c: c.port.name)
-            if len(writes) < 2:
-                continue
-            ens = ", ".join(f"cr_we_{reg.name}_{cp.instr}_{cp.stage}"
-                            for cp in reversed(writes))
-            w(f"      // The admission interlock must keep the {reg.name} write ports "
-              "exclusive.")
-            w(f"      if (!$onehot0({{{ens}}}))")
-            w(f"        $error(\"cvxif_glue: concurrent writes to custom register "
-              f"{reg.name}\");")
         w("    end")
         w("  end")
         w("  /* verilator lint_on SYNCASYNCNET */")
@@ -1480,8 +1182,8 @@ def emit_protocol_tb(desc: IsaxDesc, gen: "GlueGenerator") -> str:
 
     Checks the properties the glue is responsible for -- decode/accept,
     writeback reporting, exactly one in-order result per accepted+committed
-    instruction, none for killed ones -- plus the glue's own inline assertions
-    (encoding exclusivity, custom-register write exclusivity). Instruction
+    instruction, none for killed ones -- plus the glue's own inline assertion
+    (encoding exclusivity). Instruction
     *results* are not modelled: that is the ISAX's business, not the glue's.
     """
     n = desc.name
@@ -1987,7 +1689,7 @@ endmodule
 # --------------------------------------------------------------------------
 
 
-def emit_cva6_wrapper(desc: IsaxDesc, allow_custom_regs: bool = False) -> str:
+def emit_cva6_wrapper(desc: IsaxDesc) -> str:
     n = desc.name
     # CVA6 hardwires `commit.commit_kill = 0` (cvxif_issue_register_commit_if_
     # driver.sv), on the premise -- its own comment marks it "TODO to be
@@ -1995,23 +1697,8 @@ def emit_cva6_wrapper(desc: IsaxDesc, allow_custom_regs: bool = False) -> str:
     # It is: an older instruction can still trap. The coprocessor then executes
     # the offloaded instruction, the trap flushes it, and after the handler
     # returns it is re-fetched and executed a *second* time, with no kill in
-    # between to discard the first.
-    #
-    # Harmless for a stateless ISAX -- the orphaned result is simply never
-    # consumed, and sparkle passes 35/35 that way. Fatal for one with custom
-    # registers: measured on ANTDOTP, 80 offloads for 79 architectural
-    # instructions, and the accumulator ends up one MAC too far.
-    if desc.registers and not allow_custom_regs:
-        raise GlueError(
-            f"'{n}' has {len(desc.registers)} custom register(s) "
-            f"({', '.join(r.name for r in desc.registers)}), which are not safe "
-            "on CVA6: it never raises commit_kill, so an instruction offloaded "
-            "in the shadow of a trapping instruction executes twice -- once "
-            "before the flush and once after the handler returns -- and the "
-            "second execution accumulates on top of the first. Stateless ISAXes "
-            "are fine. Pass --allow-custom-regs to generate anyway (results are "
-            "correct only if no ISAX instruction is ever flushed), or fix it "
-            "core-side by driving commit_kill on flush.")
+    # between to discard the first. Harmless, because the ISAX has no state:
+    # the orphaned result is simply never consumed.
     return f"""// ===========================================================================
 // CVA6 eXtension-interface wrapper for ISAX '{n}'.
 //
@@ -2147,8 +1834,7 @@ def generate(yaml_path: str, sv_path: str | None = None,
              no_input_buffer: bool = True,
              ooo_result: bool = True,
              emit_cva6: bool = False,
-             emit_e40px: bool = False,
-             allow_custom_regs: bool = False) -> list[str]:
+             emit_e40px: bool = False) -> list[str]:
     desc = parse_isax_yaml(yaml_path)
     module = f"ISAX_{desc.name}"
     if sv_path is None:
@@ -2188,7 +1874,7 @@ def generate(yaml_path: str, sv_path: str | None = None,
     if emit_cva6:
         cva6_path = os.path.join(out_dir, f"cvxif_coproc_cva6_{desc.name}.sv")
         with open(cva6_path, "w") as f:
-            f.write(emit_cva6_wrapper(desc, allow_custom_regs))
+            f.write(emit_cva6_wrapper(desc))
         written.append(cva6_path)
 
     if emit_testbench:
@@ -2216,11 +1902,6 @@ def main(argv: list[str] | None = None) -> int:
                     help="also emit the CV32E40PX wrapper (same CV-X-IF revision "
                          "as CV32E40X, but packed structs from "
                          "cv32e40px_core_v_xif_pkg instead of an interface)")
-    ap.add_argument("--allow-custom-regs", action="store_true",
-                    help="generate the CVA6 wrapper even for an ISAX with custom "
-                         "registers. CVA6 never raises commit_kill, so such an "
-                         "ISAX double-executes on a flush; only safe if no ISAX "
-                         "instruction is ever flushed.")
     ap.add_argument("--testbench", action="store_true",
                     help="also emit a self-checking CV-X-IF protocol testbench")
     ap.add_argument("--in-order-result", dest="ooo_result", action="store_false",
@@ -2250,16 +1931,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--non-speculative", dest="speculative", action="store_false",
                     help="force commit-gated admission (the pre-2026 default): admit only "
                          "after the core marked the instruction non-speculative. Serialises "
-                         "ISAX execution but needs no rollback, so it is what an ISAX with "
-                         "custom registers gets -- automatically, without this flag.")
+                         "ISAX execution.")
     ap.add_argument("--speculative", action="store_true",
                     help="(now the default; accepted for compatibility) "
                          "admit instructions at the issue handshake instead of "
                          "at the commit, holding results until they commit. "
                          "Overlaps execution on hosts whose issue runs ahead of "
-                         "commit (CV32E40X does). Requires an ISAX with no "
-                         "custom registers -- a killed instruction is dropped, "
-                         "there is no rollback.")
+                         "commit (CV32E40X does).")
     args = ap.parse_args(argv)
 
     try:
@@ -2270,8 +1948,7 @@ def main(argv: list[str] | None = None) -> int:
                            no_input_buffer=args.no_input_buffer,
                            ooo_result=args.ooo_result,
                            emit_cva6=args.cva6_wrapper,
-                           emit_e40px=args.e40px_wrapper,
-                           allow_custom_regs=args.allow_custom_regs)
+                           emit_e40px=args.e40px_wrapper)
     except GlueError as e:
         print(f"cvxif_glue_gen: error: {e}", file=sys.stderr)
         return 1

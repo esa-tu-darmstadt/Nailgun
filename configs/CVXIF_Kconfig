@@ -11,11 +11,7 @@ menu "CV-X-IF integration configuration"
 			commit-gated input buffer from the glue.
 
 			Set this to force the old commit-gated admission, which
-			serialises ISAX execution (max 1 in the datapath) but needs
-			no rollback. An ISAX with custom registers falls back to it
-			automatically -- a killed entry is dropped and there is no
-			way to undo its register writes -- so this switch is only
-			needed to force the fallback for an ISAX without them.
+			serialises ISAX execution (max 1 in the datapath).
 
 	config CVXIF_IN_ORDER_RESULT
 		bool "In-order result emission (stage results to the last stage)"
@@ -44,17 +40,6 @@ menu "CV-X-IF integration configuration"
 			cost of ~125 register bits and a cycle of latency. The
 			commit-gated build always keeps it -- there the buffer IS
 			the wait for the commit.
-
-	config CVXIF_ALLOW_CUSTOM_REGS
-		bool "CVA6: allow ISAXes with custom registers despite commit_kill=0"
-		depends on CORE_CVA6_UPSTREAM
-		default n
-		help
-			CVA6 hardwires commit.commit_kill = 0, so an ISAX instruction
-			offloaded in the shadow of a trapping instruction executes
-			twice. Stateless ISAXes are unaffected; ISAXes with custom
-			registers are corrupted, so the CVA6 wrapper refuses them
-			unless this is set. See docs/cvxif.md.
 
 	config CVXIF_GEN_PROTOCOL_TB
 		bool "Also emit the self-checking CV-X-IF protocol testbench"

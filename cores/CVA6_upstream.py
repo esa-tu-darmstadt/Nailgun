@@ -18,10 +18,6 @@ from scaiev import CoreExtensions
 # filelist.f. The datasheet is CVXIF.yaml, the interface datasheet, not a
 # pipeline model of CVA6 -- the ISAX schedules against the handshakes.
 #
-# CVA6 hardwires `commit.commit_kill = 0`, so ISAXes with custom registers
-# double-execute on a flush; the glue generator refuses them unless
-# CVXIF_ALLOW_CUSTOM_REGS=y. See docs/cvxif.md.
-#
 # Simulation is the regular cocotb flow, through
 # SCAIE-V's `CVA6_tb_wrapper.v`:
 #

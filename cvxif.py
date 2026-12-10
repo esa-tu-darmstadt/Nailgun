@@ -201,7 +201,6 @@ def run_cvxif(core, isax_desc, out_dir, kconf_syms):
     else:
         glue_args = list(core_support.cvxif_glue_args())
         # Speculative admission is the generator's default; only the opt-out is passed.
-        # An ISAX with custom registers falls back on its own, so nothing to do here.
         if _kconf_y(kconf_syms, "CVXIF_NON_SPECULATIVE"):
             glue_args.append("--non-speculative")
         # Out-of-order emission and the input-buffer bypass are the generator's defaults;
@@ -211,8 +210,6 @@ def run_cvxif(core, isax_desc, out_dir, kconf_syms):
             glue_args.append("--in-order-result")
         if _kconf_y(kconf_syms, "CVXIF_INPUT_BUFFER"):
             glue_args.append("--input-buffer")
-        if _kconf_y(kconf_syms, "CVXIF_ALLOW_CUSTOM_REGS"):
-            glue_args.append("--allow-custom-regs")
         if _kconf_y(kconf_syms, "CVXIF_GEN_PROTOCOL_TB"):
             glue_args.append("--testbench")
         print(f" - Generating CV-X-IF glue for ISAX '{isax_name}'")
