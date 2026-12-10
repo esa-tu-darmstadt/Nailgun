@@ -881,9 +881,9 @@ class GlueGenerator:
         if not heads:
             return
         w.section("Operand / instruction-word staging")
-        w("  // CV-X-IF hands the operands over once, at issue. Reads past stage 0 need")
-        w("  // a shadow register per stage -- which is exactly what the datasheet's")
-        w("  // `costly: 1` prices in, so Longnail normally reads them at stage 0.")
+        w("  // CV-X-IF hands the operands over once, at issue. CVXIF.yaml pins their")
+        w("  // reads to stage 0 (`latest: 0`); a later read needs a shadow register")
+        w("  // per stage.")
         src = {"RdRS1": "ib_rs1_q", "RdRS2": "ib_rs2_q", "RdInstr": "ib_instr_q"}
         sig = {"RdRS1": "stg_rs1", "RdRS2": "stg_rs2", "RdInstr": "stg_instr"}
         for head in heads:
