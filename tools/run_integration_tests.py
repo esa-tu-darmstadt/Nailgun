@@ -399,7 +399,8 @@ if args.cores is not None:
         print(f"Unknown core(s): {sorted(unknown)}. Available: {sorted(available)}", file=sys.stderr)
         exit(2)
     cores = [entry for entry in cores if entry[0].upper() in requested]
-    print(f"Filtering to core(s): {[entry[0] for entry in cores]}", flush=True)
+    # On stderr: with --list, stdout carries the job list only.
+    print(f"Filtering to core(s): {[entry[0] for entry in cores]}", file=sys.stderr, flush=True)
 
 for core, core_features, timeout_scale in cores:
     for template in command_templates:
@@ -424,7 +425,8 @@ for core, core_features, timeout_scale in cores:
         parallelizable_commands.append(CommandJob(f'SCAIEV_DO_NOT_REBUILD="y" CORE="{core}" {cmd}'))
 
 if args.list:
-    for job in sequential_commands + parallelizable_commands:
+    for job in (init_commands + patch_compiler_commands
+                + sequential_commands + parallelizable_commands):
         print(job.env_str)
     exit(0)
 

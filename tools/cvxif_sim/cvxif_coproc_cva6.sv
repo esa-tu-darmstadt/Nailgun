@@ -23,8 +23,14 @@
 // driver.sv) and raises commit in the same cycle as the issue handshake, so no
 // instruction is ever killed. An instruction offloaded in the shadow of a
 // trapping one therefore executes, and executes again after the handler
-// returns. Harmless, because the ISAX has no state: the orphaned result is
-// never consumed.
+// returns. The ISAX has no state, so the repeated execution by itself is
+// harmless, but the orphaned result is NOT discarded: cvxif_fu.sv accepts every
+// result (result_ready = 1) and the scoreboard writes it to the entry with that
+// transaction id. Known limitation: the flush resets the scoreboard pointers,
+// so an orphan that returns after its id has been handed out again overwrites
+// the result of an unrelated instruction. That needs an ISAX whose latency
+// exceeds the refetch time after the flush; such an ISAX is unsafe on CVA6 with
+// traps or interrupts until the wrapper learns about the flush.
 // ===========================================================================
 module cvxif_coproc_cva6 #(
   parameter int unsigned X_ID_WIDTH  = 4,

@@ -34,8 +34,7 @@ class CV32E40XUpstreamSupport(CVXIFCoreSupport):
         return "CV32E40X_upstream"
 
     def get_extensions(self) -> CoreExtensions:
-        # Matches the SCAIE-V CV32E40X entry and the rv32im_zicsr march the
-        # cvxif_sim test programs are built with.
+        # Matches the SCAIE-V CV32E40X entry.
         return CoreExtensions(['I', 'M', 'Zicsr'], "ilp32", 32)
 
     def get_linker_file(self) -> str:
@@ -111,10 +110,9 @@ EXTRA_ARGS+=-Wno-WIDTHEXPAND -Wno-LITENDIAN -Wno-WIDTHTRUNC -Wno-BLKANDNBLK
         }
 
     def filter_synthesis_core_srcs(self, core_srcs, core_dir) -> list[str]:
-        # The upstream manifest lists the same simulation-only RVFI files as
-        # the SCAIE-V fork's (unsynthesizable: `parameter string` in
-        # cv32e40x_rvfi_sim_trace.sv). No maketop top / scaiev wrapper here,
-        # so only the source filter applies.
+        # The upstream manifest lists simulation-only RVFI files
+        # (unsynthesizable: `parameter string` in cv32e40x_rvfi_sim_trace.sv)
+        # and the RVFI wrapper around the core.
         markers = ("cv32e40x_rvfi", "cv32e40x_wrapper.sv")
         kept = [s for s in core_srcs if not any(m in s for m in markers)]
         if len(kept) != len(core_srcs):

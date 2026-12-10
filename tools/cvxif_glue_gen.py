@@ -58,7 +58,8 @@ What the glue does
    the interface requires to report back with ``we = 0``.
 
 Not supported (see the datasheet header for the reasoning): ``RdPC``/``WrPC``,
-``RdRD``, ``RdMem``/``WrMem``, ``RdX``/``WrX``, ``MultiRdMem``/``MultiWrMem``,
+``RdRD``, ``RdMem``/``WrMem``, ``RdX``/``WrX`` (ports ``RdCore``/``WrCore``),
+``MultiRdMem``/``MultiWrMem``,
 ``always`` blocks, data-dependent ``WrRD`` valid, and custom registers.  Each
 is reported with a diagnostic instead of being silently mis-generated.
 
@@ -125,9 +126,14 @@ def parse_isax_yaml(path: str) -> IsaxDesc:
                 f"{path}: ISAX declares the custom register '{entry['register']}'. "
                 "The CV-X-IF glue does not implement custom registers.")
         elif "instruction" in entry:
+            mask = entry.get("mask")
+            if not isinstance(mask, str):
+                raise GlueError(
+                    f"{path}: instruction '{entry['instruction']}' needs an encoding "
+                    f"`mask` string, got {mask!r}")
             instructions.append(Instruction(
                 name=entry["instruction"],
-                mask=entry["mask"],
+                mask=mask,
                 ifaces={s["interface"] for s in entry.get("schedule", []) or []},
             ))
         elif "always" in entry:
@@ -211,8 +217,6 @@ def parse_sv_ports(path: str, module: str) -> list[SvPort]:
             width = 1  # a new group without a range is a 1-bit group
         if msb is not None:
             width = int(msb) - int(lsb) + 1
-        elif new_dir:
-            width = 1
         if direction is None:
             raise GlueError(f"{path}: port '{name}' has no direction")
         ports.append(SvPort(name, direction, width))
@@ -232,8 +236,9 @@ _UNSUPPORTED_HEADS = {
     "WrMem": "the memory (request/response) interface was removed in CV-X-IF v1.0",
     "MultiRdMem": "no counterpart in CV-X-IF",
     "MultiWrMem": "no counterpart in CV-X-IF",
-    "RdCore": "no counterpart in CV-X-IF",
-    "WrCore": "no counterpart in CV-X-IF",
+    # The ports of the datasheet interfaces RdX / WrX.
+    "RdCore": "CV-X-IF has no register-file access by index (RdX)",
+    "WrCore": "CV-X-IF has no register-file access by index (WrX)",
 }
 
 
@@ -696,10 +701,12 @@ class GlueGenerator:
           assign x_issue_ready_o = ~dec_any | (ib_free & rs_ok);
           wire issue_hs = x_issue_valid_i & dec_any & ib_free & rs_ok;
 
-          // Age comparison in the wrapping id space (ids are allocated
-          // incrementally and the in-flight window is far smaller than half the
-          // id space): the modular difference lands in the negative half exactly
-          // when commit.id is older.
+          // Age comparison in the wrapping id space: the modular difference lands
+          // in the negative half exactly when commit.id is older. This assumes
+          // incrementally allocated ids and fewer than 2**(X_ID_WIDTH-1)
+          // instructions between an issue and its commit; the glue does not check
+          // either. The supported cores commit at most a pipeline depth after the
+          // issue (CV32E40PX and CVA6 in the issue cycle itself).
           wire [X_ID_WIDTH-1:0] cmt_delta_ib  = x_commit_id_i - ib_id_q;
           wire [X_ID_WIDTH-1:0] cmt_delta_new = x_commit_id_i - x_issue_req_id_i;
           wire cmt_older_ib = cmt_delta_ib[X_ID_WIDTH-1];  // strictly older
@@ -1076,15 +1083,18 @@ class GlueGenerator:
           assign x_result_id_o      = res_id_q;
           assign x_result_data_o    = X_RFW_WIDTH'(res_data_q);
         """)
-        # rd and we are gated with result_valid on purpose. The spec leaves the
-        # result fields undefined while result_valid is 0, but CV32E40PX reads
-        # rd anyway: cv32e40px_x_disp.sv suppresses its RAW stall with
+        # rd and we are zero while the result register is empty. The spec leaves
+        # the result fields undefined while result_valid is 0, but upstream
+        # CV32E40PX reads rd anyway: cv32e40px_x_disp.sv suppresses its RAW stall
+        # with
         #   dep = regs_used & scoreboard[rs] & (x_result_rd_i != rs)
-        # -- no `& x_result_valid_i`. Holding the previous transaction's rd
-        # therefore cancels the interlock for the *next* instruction writing the
-        # same register, and a dependent instruction reads the register one
-        # writeback too early (measured: every result shifted by one). Driving
-        # zero between transactions costs 5 gates and makes the term harmless.
+        # -- no `& x_result_valid_i`. A held rd of the previous transaction
+        # cancels the interlock for the *next* instruction writing the same
+        # register, and a dependent instruction reads the register one writeback
+        # too early (measured: every result shifted by one).
+        # core_patches/cv32e40px_xif_result_handshake.patch qualifies that term
+        # with the result handshake; driving zero costs 5 gates and keeps the
+        # glue correct on a core without it.
         w("""
           assign x_result_rd_o      = res_valid_q ? res_rd_q : 5'b0;
           assign x_result_we_o      = res_valid_q ? (X_RFW_WIDTH/32)'(res_we_q)

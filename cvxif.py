@@ -19,8 +19,10 @@ wrapper (get_tb_wrapper_files()) and memory map drive it.
 """
 import glob
 import os
+import shlex
 import shutil
 import subprocess
+import sys
 
 import error
 import run_cmd
@@ -179,7 +181,7 @@ def _apply_core_patch(target_dir, patch_file):
     if not os.path.isfile(patch_file):
         error.exit_error(f"CV-X-IF core patch not found: {patch_file}", error.USER_ERROR)
     print(f" - Applying core patch {os.path.basename(patch_file)}")
-    run_cmd.run(target_dir, f"patch -p1 -s -f < {patch_file}",
+    run_cmd.run(target_dir, f"patch -p1 -s -f -i {shlex.quote(patch_file)}",
                 f"Could not apply CV-X-IF core patch {patch_file}", error.CVXIF_BASE + 1)
 
 
@@ -230,8 +232,9 @@ def run_cvxif(core, isax_desc, out_dir, kconf_syms):
         if _kconf_y(kconf_syms, "CVXIF_INPUT_BUFFER"):
             glue_args.append("--input-buffer")
         print(f" - Generating CV-X-IF glue for ISAX '{isax_name}'")
-        run_cmd.run(".", f"python3 tools/cvxif_glue_gen.py {' '.join(glue_args)} "
-                         f"{isax_desc} -o {target_dir}",
+        glue_cmd = [sys.executable, os.path.join("tools", "cvxif_glue_gen.py"),
+                    *glue_args, isax_desc, "-o", target_dir]
+        run_cmd.run(".", shlex.join(glue_cmd),
                     "CV-X-IF glue generation failed", error.CVXIF_BASE + 2)
         shutil.copy(core_support.get_coproc_wrapper(), target_dir)
 
