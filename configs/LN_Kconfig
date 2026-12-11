@@ -142,15 +142,12 @@ menu "Longnail HLS configuration"
 			default y
 			help
 			  Runs right after scheduling, on ALL candidate solutions, and
-			  is written back into scheduling_solutions_<n>.mlir. Every
-			  HW-gen run that replays that MLIR (SOLUTION_MLIR_ENTRY_POINT,
-			  e.g. an evaluation sweep that builds one design per solution)
-			  inherits the optimized bindings instead of re-solving the ILP.
-			  The MRT before/after is dumped next to the MLIR
-			  (mrt_{before,after}_slot_binding_opt_<n>.txt). HW-gen only
-			  runs the optimization itself (on the selected solution) for a
-			  supplied MLIR that was scheduled without it, recognised by
-			  the missing 'after' dump next to it.
+			  is written back into scheduling_solutions_<n>.mlir. The MRT
+			  before/after is dumped next to the MLIR
+			  (mrt_{before,after}_slot_binding_opt_<n>.txt). A HW-gen run
+			  that replays a solutions MLIR (SOLUTION_MLIR_ENTRY_POINT)
+			  optimizes the selected solution instead, since the MLIR does
+			  not record whether its bindings were optimized.
 		config LN_OPTIMIZE_SLOT_BINDINGS_TIMEOUT
 			depends on LN_OPTIMIZE_SLOT_BINDINGS
 			int "Slot-binding optimization timeout (seconds)"

@@ -211,26 +211,18 @@ def slot_binding_opt_flag(kconfig_syms):
     return f"-optimize-slot-bindings=\"timeout={osb_timeout} solver={ilp_solver}\""
 
 
-def mrt_dump_path(out_dir, iteration, when):
-    """ASCII MRT dump taken `when` ('before'/'after') the slot-binding optimization. The
-    'after' dump doubles as the marker that a scheduling solutions MLIR already carries
-    optimized slot bindings: it is written in the same step that rewrites the MLIR."""
-    return os.path.abspath(os.path.join(out_dir,
-                                        f"mrt_{when}_slot_binding_opt_{iteration}.txt"))
-
-
 def optimize_slot_bindings_after_scheduling(out_dir, ln_path, sched_sol_mlir_file,
                                             iteration, kconfig_syms, show_ln_output):
     """Run the ILP slot-binding optimization on the scheduling result, in place.
 
-    Applied once to all candidate solutions and written back into
-    scheduling_solutions_<n>.mlir, so every HW-gen that replays that MLIR
-    (SOLUTION_MLIR_ENTRY_POINT) inherits the optimized bindings instead of re-solving the
-    ILP. The MRT before and after is dumped next to the MLIR."""
+    Applied to all candidate solutions and written back into
+    scheduling_solutions_<n>.mlir. The MRT before and after is dumped next to the MLIR
+    (mrt_{before,after}_slot_binding_opt_<n>.txt)."""
     def dump_mrt(when):
+        dump_path = os.path.join(out_dir, f"mrt_{when}_slot_binding_opt_{iteration}.txt")
         # -visualize-mrt prints to stdout and has no output-file option.
         run_cmd.run(out_dir, f"{ln_path} -visualize-mrt {sched_sol_mlir_file} -o /dev/null "
-                    f"> {mrt_dump_path(out_dir, iteration, when)}",
+                    f"> {dump_path}",
                     "Longnail MRT visualization failed", error.LN_BASE + 11, show_ln_output, 200)
 
     dump_mrt("before")
@@ -325,10 +317,9 @@ def run_hw_gen(out_dir, ln_path, sched_sol_mlir_file, sched_sol_kconf_file, sche
     # selected one erased right after.
     longnail_hw_gen_flags = [f"-select-lil-solution=\"{sol_selection_args}\""]
 
-    # The slot-binding optimization runs right after scheduling, so the solutions we are
-    # handed already carry the optimized bindings. `optimize_slot_bindings` is only set
-    # for a replayed MLIR that was scheduled without it: then solve here, on the
-    # selected solution only.
+    # A fresh schedule had its slot bindings optimized right after scheduling.
+    # `optimize_slot_bindings` is set for a replayed solutions MLIR, which may or may not
+    # have been: then solve here, on the selected solution only.
     if visualize_mrt:
         longnail_hw_gen_flags.append("-visualize-mrt")
     if optimize_slot_bindings:
@@ -449,16 +440,10 @@ def run_longnail(mlir_paths, datasheet, kconfig_syms, out_dir, iteration, critic
     else:
         sched_sol_mlir_file = prepared_sched_mlir_file
         sched_sol_kconf_file = os.path.join(os.path.dirname(sched_sol_mlir_file), "Kconfig_0")
-        # The supplied MLIR normally carries the optimized bindings already. One that was
-        # scheduled without the optimization (no 'after' MRT dump next to it) would
-        # silently lose it, so solve in HW-gen for exactly those.
-        m = re.search(r"_(\d+)\.mlir$", os.path.basename(sched_sol_mlir_file))
-        marker = mrt_dump_path(os.path.dirname(sched_sol_mlir_file),
-                               int(m.group(1)) if m else 0, "after")
-        optimize_in_hw_gen = optimize_slot_bindings and not os.path.exists(marker)
-        if optimize_in_hw_gen:
-            print(f"   Note: {os.path.relpath(sched_sol_mlir_file, '.')} was scheduled without "
-                  "the slot-binding optimization -- optimizing during HW generation instead.")
+        # The IR does not record whether the supplied MLIR's bindings were optimized, so
+        # optimize the selected solution during HW-gen. On already optimized bindings this
+        # only costs the solve.
+        optimize_in_hw_gen = optimize_slot_bindings
 
     print(" - Run HW generation")
     run_hw_gen(out_dir, ln_path, sched_sol_mlir_file, sched_sol_kconf_file, sched_sol_config_file, sol_selection_file, kconfig_syms, show_ln_output, optimize_in_hw_gen)
