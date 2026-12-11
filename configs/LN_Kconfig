@@ -124,6 +124,17 @@ menu "Longnail HLS configuration"
 			bool "Inter-Instruction sharing"
 			default n
 	endmenu
+	config LN_ALIGN_SHARING_GROUP_WRRD
+		depends on LN_SCHED_ALGO_MI
+		bool "Align the WrRD writebacks of a sharing group"
+		default y
+		help
+		  Passes alignSharingGroupWrRD to -schedule-lil. When enabled, the
+		  WrRD writebacks (including spawn writebacks) of all instructions
+		  in one sharing group are scheduled into the same stage. Shorter
+		  instructions then wait for the group's latest writeback, which
+		  can turn their writeback into a decoupled spawn. Longnail's
+		  fallback solution (index 0) does not honor this constraint.
 	config LN_PREDEFINED_SG_SELECTION
 		depends on LN_SCHED_ALGO_MI
 		string "Longnail apply predefined sharing group selection"
