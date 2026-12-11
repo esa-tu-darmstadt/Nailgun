@@ -1,7 +1,6 @@
 import os
 
-from cores.utils.cv32e40_testbench import CV32E40Testbench
-from cores.utils.cv32e40x_synthesis import CV32E40XSynthesisSources
+from cores.utils.cv32e40 import CV32E40Testbench, CV32E40XSynthesisSources
 from cores.utils.helpers import read_flist
 from cvxif import CVXIFCoreSupport
 from scaiev import CoreExtensions

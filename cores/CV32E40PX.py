@@ -1,7 +1,7 @@
 import glob
 import os
 
-from cores.utils.cv32e40_testbench import CV32E40Testbench
+from cores.utils.cv32e40 import CV32E40Testbench
 from cvxif import CVXIFCoreSupport
 from scaiev import CoreExtensions
 
