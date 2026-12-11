@@ -1,7 +1,7 @@
 import os
 
 from cores.utils.cv32e40_testbench import CV32E40Testbench
-from cores.utils.helpers import read_flist
+from cores.utils.helpers import drop_cv32e40x_sim_srcs, read_flist
 from cvxif import CVXIFCoreSupport
 from scaiev import CoreExtensions
 
@@ -80,15 +80,7 @@ class CV32E40XUpstreamSupport(CV32E40Testbench, CVXIFCoreSupport):
         return "top"
 
     def filter_synthesis_core_srcs(self, core_srcs, core_dir) -> list[str]:
-        # The upstream manifest lists simulation-only RVFI files
-        # (unsynthesizable: `parameter string` in cv32e40x_rvfi_sim_trace.sv)
-        # and the RVFI wrapper around the core.
-        markers = ("cv32e40x_rvfi", "cv32e40x_wrapper.sv")
-        kept = [s for s in core_srcs if not any(m in s for m in markers)]
-        if len(kept) != len(core_srcs):
-            print(f" - CV32E40X_upstream: dropped {len(core_srcs) - len(kept)} "
-                  f"simulation-only core source(s) from the synthesis list")
-        return kept
+        return drop_cv32e40x_sim_srcs(core_srcs, "CV32E40X_upstream")
 
     def get_cvxif_core_filelist(self, core_dir):
         srcs, incs, _ = read_flist(os.path.join(core_dir, "cv32e40x_manifest.flist"),

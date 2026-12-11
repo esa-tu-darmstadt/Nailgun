@@ -64,3 +64,17 @@ def read_flist(path, variables = None):
 
     read(path)
     return srcs, incdirs, defines
+
+def drop_cv32e40x_sim_srcs(core_srcs, label):
+    """Remove the simulation-only files of a `cv32e40x_manifest.flist`.
+
+    The manifest lists the RVFI tracer (unsynthesizable: `parameter string`
+    in cv32e40x_rvfi_sim_trace.sv) and `bhv/cv32e40x_wrapper.sv`, the RVFI and
+    assertion wrapper around the core. `label` names the core in the log line.
+    """
+    markers = ("cv32e40x_rvfi", "cv32e40x_wrapper.sv")
+    kept = [s for s in core_srcs if not any(m in s for m in markers)]
+    if len(kept) != len(core_srcs):
+        print(f" - {label}: dropped {len(core_srcs) - len(kept)} "
+              f"simulation-only core source(s) from the synthesis list")
+    return kept
