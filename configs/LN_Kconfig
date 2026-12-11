@@ -32,32 +32,18 @@ menu "Longnail HLS configuration"
 		string "Decompose wide multiplies onto a lane grid of N bits (0 = off)"
 		default "0"
 		help
-		  Runs -decompose-wide-muls with this lane width before the scheduling
-		  problem is built: a width-W multiply becomes (W/N)^2 single-lane tile
-		  products (or W/N*(W/N+1)/2 for a truncating comb.mul) plus explicit
-		  cross-tile accumulation. Every tile then spans exactly ONE lane, so
-		  the shared multiplier instance carries no cross-lane tiles and
-		  maxSlotsNeeded drops to 1 -- which lifts the allocation floor and lets
-		  the scheduler fold the tiles onto fewer physical lanes as II grows.
-		  The accumulation adders are ordinary comb.add ops: each must fit one
-		  clock cycle and counts against the operator library's add limit.
+		  Runs -decompose-wide-muls before scheduling: a W-bit multiply with
+		  W % N == 0 and W > N becomes single-lane N-bit tile products plus an
+		  adder tree, so a shared multiplier can fold the tiles onto fewer
+		  lanes as II grows. Needs resource sharing of an allowSplit
+		  multiplier and pays off mainly at II > 1; otherwise it just adds
+		  tiles and adders (each adder counts against the operator library's
+		  add limit).
 
-		  May be a COMMA-SEPARATED LIST of candidate lane widths, tried in order
-		  per multiply; the first that divides that multiply's operand width
-		  wins. That decomposes operands of different widths at their own lane
-		  width in one run: "16,12" puts a 32x32 multiply on 16-bit lanes and a
-		  24x24 one on 12-bit lanes, which no single value can (16 does not
-		  divide 24, 12 does not divide 32).
+		  A comma-separated list ("16,12") is tried in order per multiply; the
+		  first width that divides it wins.
 
-		  Requires W % N == 0; other multiplies are left untouched, as are ops
-		  already at or below N bits. At II=1 the tiles co-fire, so the slot
-		  count rises to match: it only pays when II may rise or when N matches
-		  a lane grid other operations already need. The lane folding needs a
-		  resource-sharing scheduler and a multiplier marked allowSplit in the
-		  operator library; otherwise the pass only adds tiles and adders.
-
-		  Applied while preparing the scheduling problem, so it has no effect
-		  with PREPARED_MLIR_ENTRY_POINT or SOLUTION_MLIR_ENTRY_POINT.
+		  No effect with PREPARED_MLIR_ENTRY_POINT or SOLUTION_MLIR_ENTRY_POINT.
 	config LN_SCHEDULE_TIMEOUT
 		int "Longnail scheduling timeout in seconds"
 		default 10
