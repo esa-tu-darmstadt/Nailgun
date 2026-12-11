@@ -24,37 +24,49 @@ InstructionSet sparkle {
   instructions {
     sparkle_ell {
       encoding: 7'b0000010 :: rs2[4:0] :: rs1[4:0] :: 3'b111 :: rd[4:0] :: 7'b1111011;
-      behavior: X[rd] = ELL(X[rs1] ^ X[rs2]);
+      behavior: {
+        spawn {
+          X[rd] = ELL(X[rs1] ^ X[rs2]);
+        }
+      }
     }
 
     sparkle_rcon {
       encoding: 4'b0000 :: imm[2:0] :: rs2[4:0] :: rs1[4:0] :: 3'b110 :: rd[4:0] :: 7'b1111011;
-      behavior: X[rd] = X[rs1] ^ RCON[imm];
+      behavior: {
+        spawn {
+          X[rd] = X[rs1] ^ RCON[imm];
+        }
+      }
     }
 
     sparkle_whole_enci_x {
       encoding: 4'b1000 :: imm[2:0] :: rs2[4:0] :: rs1[4:0] :: 3'b110 :: rd[4:0] :: 7'b1111011;
       behavior: {
-        unsigned<32> xi = X[rs1], yi = X[rs2], ci = RCON[imm];
-        for (unsigned<3> k = 0; k < 4; ++k) {
-          xi += ROTR(yi, ROT_0[k]);
-          yi ^= ROTR(xi, ROT_1[k]);
-          xi ^= ci;
+        spawn {
+          unsigned<32> xi = X[rs1], yi = X[rs2], ci = RCON[imm];
+          for (unsigned<3> k = 0; k < 4; ++k) {
+            xi += ROTR(yi, ROT_0[k]);
+            yi ^= ROTR(xi, ROT_1[k]);
+            xi ^= ci;
+          }
+          X[rd] = xi;
         }
-        X[rd] = xi;
       }
     }
 
     sparkle_whole_enci_y {
       encoding: 4'b1001 :: imm[2:0] :: rs2[4:0] :: rs1[4:0] :: 3'b110 :: rd[4:0] :: 7'b1111011;
       behavior: {
-        unsigned<32> xi = X[rs1], yi = X[rs2], ci = RCON[imm];
-        for (unsigned<3> k = 0; k < 4; ++k) {
-          xi += ROTR(yi, ROT_0[k]);
-          yi ^= ROTR(xi, ROT_1[k]);
-          xi ^= ci;
+        spawn {
+          unsigned<32> xi = X[rs1], yi = X[rs2], ci = RCON[imm];
+          for (unsigned<3> k = 0; k < 4; ++k) {
+            xi += ROTR(yi, ROT_0[k]);
+            yi ^= ROTR(xi, ROT_1[k]);
+            xi ^= ci;
+          }
+          X[rd] = yi;
         }
-        X[rd] = yi;
       }
     }
   }
