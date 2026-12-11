@@ -177,6 +177,16 @@ def prepare_scheduling(out_dir, ln_path, isax_mlir, prepared_sched_mlir_file, da
         run_cmd.run(out_dir, f"{ln_path} -import-sharing-groups=sharingGroupConfigPath={sharing_group_sel_yaml} {mlir_copy} -o {isax_mlir}", f"Longnail scheduling failed", error.LN_BASE + 6, show_ln_output, 200)
         os.remove(mlir_copy)
 
+    # Decompose wide multiplies onto an N-bit lane grid, between the CoreDSL
+    # lowering and prepare-schedule-lil: the scheduling problem must be built
+    # from the already-decomposed graph, so every tile occupies one slot and
+    # the allocation floor (maxSlotsNeeded) drops to one lane. "0" disables
+    # the pass; the flag is then omitted.
+    # Whitespace would split the list ("16, 12") into separate shell arguments.
+    decompose_granularity = "".join(kconfig_syms['LN_DECOMPOSE_GRANULARITY'].str_value.split())
+    decompose_flags = [f"-decompose-wide-muls=granularity={decompose_granularity}"] \
+        if decompose_granularity not in ("", "0") else []
+
     longnail_prepare_schedule_flags = [
         # Legalize control flow (e.g. switch statements) into scf before any
         # CoreDSL lowering. Both -coredsl-to-python and -lower-coredsl-to-lil
@@ -185,6 +195,7 @@ def prepare_scheduling(out_dir, ln_path, isax_mlir, prepared_sched_mlir_file, da
         "-coredsl-to-python",
         "-lower-coredsl-to-lil",
         f"-max-unroll-factor={kconfig_syms['LN_MAX_LOOP_UNROLL_FACTOR'].str_value}",
+        *decompose_flags,
         f"-prepare-schedule-lil=\"datasheet={datasheet} library={library} opTyLibrary={optylib} schedulingAlgo={sched_algo}\"",
         f"-o {prepared_sched_mlir_file}",
     ]
@@ -193,6 +204,38 @@ def prepare_scheduling(out_dir, ln_path, isax_mlir, prepared_sched_mlir_file, da
         longnail_prep_flags_str = functools.reduce(
             lambda a, b: a+" "+b, longnail_prepare_schedule_flags)
         run_cmd.run(out_dir, f"{ln_path} {longnail_prep_flags_str} {isax_mlir}", f"Longnail scheduling preparation failed", error.LN_BASE + 7, show_ln_output, 200)
+
+def slot_binding_opt_flag(kconfig_syms):
+    """The `-optimize-slot-bindings` pass flag, with solver and timeout from Kconfig."""
+    ilp_solver = resolve_solver(kconfig_syms)
+    osb_timeout = kconfig_syms['LN_OPTIMIZE_SLOT_BINDINGS_TIMEOUT'].str_value
+    return f"-optimize-slot-bindings=\"timeout={osb_timeout} solver={ilp_solver}\""
+
+
+def optimize_slot_bindings_after_scheduling(out_dir, ln_path, sched_sol_mlir_file,
+                                            iteration, kconfig_syms, show_ln_output):
+    """Run the ILP slot-binding optimization on the scheduling result, in place.
+
+    Applied to all candidate solutions and written back into
+    scheduling_solutions_<n>.mlir. The MRT before and after is dumped next to the MLIR
+    (mrt_{before,after}_slot_binding_opt_<n>.txt)."""
+    def dump_mrt(when):
+        dump_path = os.path.join(out_dir, f"mrt_{when}_slot_binding_opt_{iteration}.txt")
+        # -visualize-mrt prints to stdout and has no output-file option.
+        run_cmd.run(out_dir, f"{ln_path} -visualize-mrt {sched_sol_mlir_file} -o /dev/null "
+                    f"> {dump_path}",
+                    "Longnail MRT visualization failed", error.LN_BASE + 11, show_ln_output, 200)
+
+    dump_mrt("before")
+    # Never `-o` the input file: longnail-opt truncates the output stream on open.
+    optimized = sched_sol_mlir_file + ".slotopt"
+    run_cmd.run(out_dir,
+                f"{ln_path} {slot_binding_opt_flag(kconfig_syms)} {sched_sol_mlir_file} -o {optimized}",
+                "Longnail slot binding optimization failed", error.LN_BASE + 10,
+                show_ln_output, 200)
+    os.replace(optimized, sched_sol_mlir_file)
+    dump_mrt("after")
+
 
 def map_heuristic_to_ln_arg(kconfig_syms):
     if kconfig_syms['LN_HEURISTICS_MAX_CLIQUE'].str_value == "y":
@@ -231,6 +274,10 @@ def run_scheduling(out_dir, ln_path, critical_chains, prepared_sched_mlir_file, 
         f"-lat-1-ops-latch-inputs={lat_1_ops_latch_inputs}",
         f"-o {sched_sol_mlir_file}",
     ]
+    # Only pass -ilp-threads when pinned (LN_ILP_THREADS > 0): 0 is Longnail's
+    # own default (the CPUs in the process's affinity mask).
+    if kconfig_syms['LN_ILP_THREADS'].str_value not in ("", "0"):
+        longnail_schedule_flags.append(f"-ilp-threads={kconfig_syms['LN_ILP_THREADS'].str_value}")
     if kconfig_syms['LN_DEBUG_SCHEDULING'].str_value == "y":
         longnail_schedule_flags.append("-debug-only=hw-sched")
         longnail_schedule_flags.append("-debug-only=datapath-merging")
@@ -243,7 +290,7 @@ def run_scheduling(out_dir, ln_path, critical_chains, prepared_sched_mlir_file, 
     return sched_sol_mlir_file, sched_sol_kconf_file
 
 
-def run_hw_gen(out_dir, ln_path, sched_sol_mlir_file, sched_sol_kconf_file, sched_sol_config_file, sol_selection_file, kconfig_syms, show_ln_output):
+def run_hw_gen(out_dir, ln_path, sched_sol_mlir_file, sched_sol_kconf_file, sched_sol_config_file, sol_selection_file, kconfig_syms, show_ln_output, optimize_slot_bindings=False):
     force_min_II_solutions = kconfig_syms['LN_FORCE_MIN_II_SOLUTIONS'].str_value == "y"
     if not force_min_II_solutions and kconfig_syms['LN_PREDEFINED_SOLUTION_SELECTION'].str_value:
         sol_selection_file = os.path.abspath(kconfig_syms['LN_PREDEFINED_SOLUTION_SELECTION'].str_value)
@@ -258,25 +305,27 @@ def run_hw_gen(out_dir, ln_path, sched_sol_mlir_file, sched_sol_kconf_file, sche
 
     mi_enabled = kconfig_syms['LN_SCHED_ALGO_MI'].str_value == "y"
     visualize_mrt = mi_enabled and kconfig_syms['LN_VISUALIZE_MRT'].str_value == "y"
-    optimize_slot_bindings = mi_enabled and kconfig_syms['LN_OPTIMIZE_SLOT_BINDINGS'].str_value == "y"
     merge_pipeline_stages = mi_enabled and kconfig_syms['LN_MERGE_PIPELINE_STAGES'].str_value == "y"
-
-    longnail_hw_gen_flags = []
-
-    if visualize_mrt:
-        longnail_hw_gen_flags.append("-visualize-mrt")
-    if optimize_slot_bindings:
-        ilp_solver = resolve_solver(kconfig_syms)
-        osb_timeout = kconfig_syms['LN_OPTIMIZE_SLOT_BINDINGS_TIMEOUT'].str_value
-        longnail_hw_gen_flags.append(f"-optimize-slot-bindings=\"timeout={osb_timeout} solver={ilp_solver}\"")
-    if visualize_mrt and optimize_slot_bindings:
-        longnail_hw_gen_flags.append("-visualize-mrt")
+    merge_share_windows = merge_pipeline_stages and kconfig_syms[
+        'LN_MERGE_PIPELINE_STAGES_SHARE_WINDOWS'].str_value == "y"
 
     sol_selection_args = "forceUseMinIISolution=true" if force_min_II_solutions else f"solutionSelection={sol_selection_file}"
 
-    # Commit to one scheduling solution per sharing group up front so
-    # downstream passes work on canonical, pre-selected IR.
-    longnail_hw_gen_flags.append(f"-select-lil-solution=\"{sol_selection_args}\"")
+    # Commit to one scheduling solution per sharing group up front so downstream passes
+    # work on canonical, pre-selected IR. Longnail requires it before
+    # -materialize-instances and -lower-lil-to-hw; running it first also keeps the
+    # HW-gen slot-binding optimization below to the selected solution.
+    longnail_hw_gen_flags = [f"-select-lil-solution=\"{sol_selection_args}\""]
+
+    # A fresh schedule had its slot bindings optimized right after scheduling.
+    # `optimize_slot_bindings` is set for a replayed solutions MLIR, which may or may not
+    # have been: then solve here, on the selected solution only.
+    if visualize_mrt:
+        longnail_hw_gen_flags.append("-visualize-mrt")
+    if optimize_slot_bindings:
+        longnail_hw_gen_flags.append(slot_binding_opt_flag(kconfig_syms))
+    if visualize_mrt and optimize_slot_bindings:
+        longnail_hw_gen_flags.append("-visualize-mrt")
 
     materialize_instances_flag = "-materialize-instances"
     # `-lower-lil-to-hw` is the single splitop-gen YAML emission point: one
@@ -291,19 +340,30 @@ def run_hw_gen(out_dir, ln_path, sched_sol_mlir_file, sched_sol_kconf_file, sche
 
     # Optionally fuse same-start_time pipeline stages of mutually-exclusive
     # graphs so they share one pipeline-boundary register (after port
-    # generation dissolves the graphs, before they lower to hardware).
-    merge_pipeline_stages_flags = ["-merge-pipeline-stages"] if merge_pipeline_stages else []
+    # generation dissolves the graphs, before they lower to hardware). With
+    # LN_MERGE_PIPELINE_STAGES_SHARE_WINDOWS the fusion additionally spans the
+    # stages of one II window (cross-stage register time-multiplexing).
+    merge_pipeline_stages_flags = [
+        "-canonicalize", "-cse",
+        "-merge-pipeline-stages=\"shareWindows=true\""
+        if merge_share_windows else "-merge-pipeline-stages",
+    ] if merge_pipeline_stages else []
 
     longnail_hw_gen_flags += [
         "-materialize-pipeline-stages",
         materialize_instances_flag,
         "-materialize-predicates",
+        "-prune-dead-stage-tails",
         "-generate-isax-ports",
+        "-narrow-pipeline-stage-registers",
         *merge_pipeline_stages_flags,
+        "-canonicalize", "-cse",
         f"-lower-lil-to-hw=\"splitopYAMLDir={splitops_dir}\"",
         f"-lat-1-ops-latch-inputs={lat_1_ops_latch_inputs}",
-        "-simplify-structure", "-cse", "-print-stats",
-        "-lower-seq-to-sv", "-hw-cleanup", "-cse", "-hw-legalize-modules", "-prettify-verilog",
+        "-canonicalize", "-cse",
+        "-simplify-structure", "-canonicalize", "-cse", "-print-stats",
+        "-lower-seq-to-sv", "-hw-cleanup", "-canonicalize", "-cse", "-canonicalize",
+        "-hw-legalize-modules", "-prettify-verilog",
         f"-export-split-verilog=dir-name={os.path.abspath(out_dir)}", "-o /dev/null"
     ]
     if kconfig_syms['LN_DEBUG_HWGEN'].str_value == "y":
@@ -367,15 +427,27 @@ def run_longnail(mlir_paths, datasheet, kconfig_syms, out_dir, iteration, critic
     if is_first_iter and not skip_prepare_scheduling:
         print(" - Prepare for scheduling")
         prepare_scheduling(out_dir, ln_path, isax_mlir, prepared_sched_mlir_file, datasheet, kconfig_syms, skip_scheduling, show_ln_output)
+    optimize_slot_bindings = (kconfig_syms['LN_SCHED_ALGO_MI'].str_value == "y"
+                              and kconfig_syms['LN_OPTIMIZE_SLOT_BINDINGS'].str_value == "y")
+    optimize_in_hw_gen = False
     if not skip_scheduling:
         print(" - Run scheduling")
         sched_sol_mlir_file, sched_sol_kconf_file = run_scheduling(out_dir, ln_path, critical_chains, prepared_sched_mlir_file, sched_sol_mlir_file, sched_sol_kconf_file, iteration, kconfig_syms, show_ln_output)
+        if optimize_slot_bindings:
+            print(" - Optimize slot bindings (on the scheduling solutions)")
+            optimize_slot_bindings_after_scheduling(out_dir, ln_path, sched_sol_mlir_file,
+                                                    iteration, kconfig_syms, show_ln_output)
     else:
         sched_sol_mlir_file = prepared_sched_mlir_file
         sched_sol_kconf_file = os.path.join(os.path.dirname(sched_sol_mlir_file), "Kconfig_0")
+        # The IR does not record whether the supplied MLIR's bindings were optimized, so
+        # optimize the selected solution during HW-gen. The replayed bindings reach the
+        # solver only as a hint, which some backends ignore, and the solve may stop at
+        # its timeout: the result can differ from the run that produced the MLIR.
+        optimize_in_hw_gen = optimize_slot_bindings
 
     print(" - Run HW generation")
-    run_hw_gen(out_dir, ln_path, sched_sol_mlir_file, sched_sol_kconf_file, sched_sol_config_file, sol_selection_file, kconfig_syms, show_ln_output)
+    run_hw_gen(out_dir, ln_path, sched_sol_mlir_file, sched_sol_kconf_file, sched_sol_config_file, sol_selection_file, kconfig_syms, show_ln_output, optimize_in_hw_gen)
 
     return isax_mlir
 

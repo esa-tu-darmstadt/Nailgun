@@ -28,6 +28,22 @@ menu "Longnail HLS configuration"
 	config LN_LATENCY_1_OPS_LATCH_INPUTS
 		bool "Assume latency=1 operations latch their inputs"
 		default y
+	config LN_DECOMPOSE_GRANULARITY
+		string "Decompose wide multiplies onto a lane grid of N bits (0 = off)"
+		default "0"
+		help
+		  Runs -decompose-wide-muls before scheduling: a W-bit multiply with
+		  W % N == 0 and W > N becomes single-lane N-bit tile products plus an
+		  adder tree, so a shared multiplier can fold the tiles onto fewer
+		  lanes as II grows. Needs resource sharing of an allowSplit
+		  multiplier and pays off mainly at II > 1; otherwise it just adds
+		  tiles and adders (each adder counts against the operator library's
+		  add limit).
+
+		  A comma-separated list ("16,12") is tried in order per multiply; the
+		  first width that divides it wins.
+
+		  No effect with PREPARED_MLIR_ENTRY_POINT or SOLUTION_MLIR_ENTRY_POINT.
 	config LN_SCHEDULE_TIMEOUT
 		int "Longnail scheduling timeout in seconds"
 		default 10
@@ -59,6 +75,16 @@ menu "Longnail HLS configuration"
 		config LN_SOLVER_USE_GUROBI
 			bool "Use Gurobi (license required)"
 	endchoice
+	config LN_ILP_THREADS
+		int "ILP solver threads (0 = the CPUs the process may use)"
+		default 0
+		range 0 4096
+		help
+		  Passed to the scheduler as -ilp-threads; applies to the
+		  multi-threaded backends (Gurobi, CP-SAT). 0 uses the CPUs in the
+		  process's affinity mask, which taskset, cpusets and Slurm's core
+		  confinement restrict. A CPU quota alone (e.g. docker --cpus) does
+		  not show in the mask: set the thread count explicitly there.
 	config LN_FORCE_MIN_II_SOLUTIONS
 		bool "Longnail always use min II solution"
 		default n
@@ -106,14 +132,31 @@ menu "Longnail HLS configuration"
 			depends on LN_SCHED_ALGO_MI
 			bool "Run ILP slot-binding optimization"
 			default y
+			help
+			  Runs right after scheduling, on ALL candidate solutions, and
+			  is written back into scheduling_solutions_<n>.mlir. The MRT
+			  before/after is dumped next to the MLIR
+			  (mrt_{before,after}_slot_binding_opt_<n>.txt). A HW-gen run
+			  that replays a solutions MLIR (SOLUTION_MLIR_ENTRY_POINT)
+			  optimizes the selected solution again, since the MLIR does
+			  not record whether its bindings were optimized. The re-solve
+			  starts from the replayed bindings only as a solver hint
+			  (ignored by backends without hint support) and may stop at
+			  the timeout, so a replay can end with a different or worse
+			  binding than the run that produced the MLIR.
 		config LN_OPTIMIZE_SLOT_BINDINGS_TIMEOUT
 			depends on LN_OPTIMIZE_SLOT_BINDINGS
 			int "Slot-binding optimization timeout (seconds)"
 			default 10
 		config LN_VISUALIZE_MRT
 			depends on LN_SCHED_ALGO_MI
-			bool "Print ASCII MRT visualization before/after slot-binding optimization"
+			bool "Print ASCII MRT of the selected solution during HW-gen"
 			default n
+			help
+			  Prints the MRT after solution selection, and again after the
+			  slot-binding optimization when HW-gen runs it (replayed
+			  solutions MLIR). The dumps around the post-scheduling
+			  optimization are always written next to the solutions MLIR.
 		config LN_SPLITOP_GEN_TESTBENCH
 			depends on LN_SCHED_ALGO_MI
 			bool "Also generate cocotb testbenches for split-op modules"
@@ -122,7 +165,11 @@ menu "Longnail HLS configuration"
 	config LN_MERGE_PIPELINE_STAGES
 		depends on LN_SCHED_ALGO_MI
 		bool "Share pipeline registers across mutually-exclusive graphs"
-		default n
+		default y
+	config LN_MERGE_PIPELINE_STAGES_SHARE_WINDOWS
+		depends on LN_MERGE_PIPELINE_STAGES
+		bool "Also time-multiplex pipeline registers across the stages of one II window"
+		default y
 	menu "Debugging"
 		config LN_ALWAYS_SHOW_OUTPUT
 			bool "Always show the full output of Longnail invocations"
