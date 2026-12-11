@@ -54,6 +54,7 @@ For CI, configuration is driven by environment variables mapped to Kconfig symbo
 | `SCAIEV_DO_NOT_REBUILD` | Skip rebuilding SCAIE-V |
 | `SIM_TB_COMPILE_FLAGS` | Extra compiler flags for testbench compilation |
 | `SCV_INTERNAL_CONTEXTS_AMOUNT` | SCAIE-V multi-context register banking |
+| `CVXIF_INPUT_BUFFER` | CV-X-IF glue option (CV-X-IF cores only; see the CV-X-IF flow section) |
 | `SIM_ISS_PREDEFINED_ISAXES` | Predefined ISS ISAX definitions (e.g. `zol`) |
 
 Minimal single-test example:
@@ -89,7 +90,7 @@ Runs the full test matrix across cores and ISAXes:
 4. **Patch compilers**: Prepares clang with merged ISAX support
 5. **Parallel tests**: Runs remaining tests concurrently (up to `cpu_count` threads; no per-core job cap — concurrent sbt runs of the Scala cores are bounded host-wide by `run_cmd.sbt_semaphore()`, see Environment)
 
-Per-core feature gating (`CoreFeature` flags: Memory, Decoupled, Control, RdRD, MultiContext, ISSLockstep) filters out unsupported test/core combinations. Supported cores: CVA5, CVA6, CVA6_DUAL, PICORV32, PICCOLO, ORCA, VEX_4S, VEX_5S, CV32E40X.
+Per-core feature gating (`CoreFeature` flags: Memory, Decoupled, Control, RdRD, MultiContext, MultiReadWrite, MultiLoadStore, ISSLockstep, PC, CustomRegs, Always) filters out unsupported test/core combinations. Supported cores: CVA5, CVA6, CVA6_DUAL, PICORV32, PICCOLO, ORCA, VEX_4S, VEX_5S, CV32E40X, and the CV-X-IF cores CV32E40X_UPSTREAM, CV32E40PX, CVA6_UPSTREAM.
 
 ## CoreDSL Language
 
@@ -266,6 +267,7 @@ Six mutually exclusive entry points control where the pipeline starts:
 | `treenail.py` | CoreDSL → MLIR translation (parallelized via ThreadPoolExecutor) |
 | `longnail.py` | HLS scheduling (MLIR → SystemVerilog), supports multiple ILP solvers |
 | `scaiev.py` | Integrates custom functional units into RISC-V cores |
+| `cvxif.py` | CV-X-IF alternative to `scaiev.py`: copies the pristine core, generates glue via `tools/cvxif_glue_gen.py`, emits `filelist.f` (see the CV-X-IF flow section) |
 | `simulation.py` | Runs cocotb testbenches with ELF→HEX, optional Renode ISS lockstep |
 | `toolchain.py` | Builds the dynamic-ISAX LLVM fork (`deps/llvm_dynamic_isax`) and drives testbench compilation/disassembly with `-misax-desc=<analysis.yaml>` |
 | `picolibc.py` | Compiles minimal C library for baremetal targets |
@@ -274,6 +276,36 @@ Six mutually exclusive entry points control where the pipeline starts:
 ### Core Support Framework (`cores/`)
 
 Each supported RISC-V core (CVA5, CVA6, VexRiscv, NaxRiscv, Orca, Piccolo, PicoRV32) has a Python module implementing the `CoreSupport` interface registered via `scaiev.py`. Core selection happens through Kconfig.
+
+### CV-X-IF flow (alternative to SCAIE-V)
+
+An ISAX can also be attached to an **unmodified** CV32E40X, CV32E40PX *or* CVA6 through the standard CORE-V-XIF eXtension interface, bypassing SCAIE-V entirely. This is a first-class pipeline path: `dispatch.py` branches on `CoreSupport.uses_cvxif()` and runs `cvxif.run_cvxif()` (the sibling of `scaiev.run_scaiev()`) instead of SCAIE-V. It populates `out_dir/<core>/` with a copy of the pristine upstream core (required patches applied to the copy — `deps/` stays clean; `SCV_POST_PATCH` is honored too), the generated glue + per-core coprocessor wrapper, the `cvxif_*_top` top and a `filelist.f`. The three CV-X-IF cores extend `cvxif.CVXIFCoreSupport`, whose `get_core_srcs()` serves that filelist to the synthesis plugins. Each `tools/cvxif_sim/cvxif_*_top.sv` presents the interface of the corresponding SCAIE-V top, module name included: `top` with `clk`/`rst` and the full CV32E40X pin list for the two OBI cores, `cva6_ariane_wrapper` with flat AXI4 for CVA6. `SIM_ENABLE=y` runs the regular cocotb flow: because of that, SCAIE-V's own `testbench` wrappers drive them (`CVXIFCoreSupport.get_tb_wrapper_files()`: `cv32e40x_tb_wrapper.v` + `obi_axi_adapter.sv`, `CVA6_tb_wrapper.v`), with the memory map and linker script of the corresponding SCAIE-V core. In `tools/run_integration_tests.py` all three declare `NONE`: no `PC`, `Always`, `Memory`, `Control`, `Decoupled` or `CustomRegs`. They pass its 7 basic templates (21/21). `NO_ISAX=y` works too: the generated glue then accepts no instruction — a CPU-only baseline. Kconfig knob, contributed by `CVXIFCoreSupport.get_kconfig_fragment()`: `CVXIF_INPUT_BUFFER` (usable as a `make ci` env var). The pieces:
+
+- `deps/longnail/datasheets/CVXIF.yaml` — virtual datasheet describing the *interface*, not a core pipeline: its stages are the glue's own shadow pipeline. The three CV-X-IF cores select it through `CVXIFCoreSupport.get_longnail_datasheet_name()`.
+- `tools/cvxif_glue_gen.py` — generates the glue `cvxif_glue.sv` (decode → issue/commit/result handshakes → `RdIValid`/`RdStall` shadow pipeline). Invoked by `cvxif.run_cvxif()` during `make ci`.
+- `tools/cvxif_sim/cvxif_coproc_{e40x,e40px,cva6}.sv` — static per-core wrappers that bind `cvxif_glue` to the core's interface flavour; `CVXIFCoreSupport.get_coproc_wrapper()` selects one, `run_cvxif()` copies it next to the glue, and the core's top instantiates it.
+
+- `CORE=CV32E40X_UPSTREAM` — **pristine upstream `openhwgroup/cv32e40x`** (`deps/cv32e40x`, master HEAD d952cd63 — *not* the SCAIE-V fork, which only adds hooks this flow does not use) with the coprocessor on `cv32e40x_if_xif`. Registered as a core by `cores/CV32E40X_upstream.py` (`CORE_CV32E40X_UPSTREAM`, `has_isax_support() = False`, datasheet `CVXIF.yaml`), so `CORE=CV32E40X_UPSTREAM ... make ci` schedules against the interface. Verified with sparkle and XCoreVSimd (all 21 CORE-V SIMD instructions — which CV32E40X has no hardware for, since it ships only RV32I/E+M+A+B and leaves the PULP/SIMD extensions to CV-X-IF).
+
+- `CORE=CVA6_UPSTREAM` — the same, on **pristine upstream `openhwgroup/cva6`** (`deps/cva6_upstream`, a worktree of the SCAIE-V fork's base commit `bcb0f7de`), config `cv32a60x`. Needs **no core patch and no config edit**: `CvxifEn` is already 1 upstream. Registered as a core by `cores/CVA6_upstream.py` (`CORE_CVA6_UPSTREAM`, `has_isax_support() = False`, datasheet `CVXIF.yaml`). Sources come from CVA6's own `core/Flist.cva6` (expanded for `CVA6_REPO_DIR`/`HPDCACHE_DIR`/`TARGET_CFG`), the top is `cvxif_cva6_top.sv` (upstream `ariane.sv` with the example coprocessor swapped out).
+
+  CVA6 speaks CV-X-IF **v1.0**, not rev 458c8a73: one `cvxif_req_t`/`cvxif_resp_t` struct pair, operands on a separate `register` channel, plus `issue_resp.register_read`; no memory interface and no result side-band. `tools/cvxif_sim/cvxif_coproc_cva6.sv` is the translation. It works out because CVA6 sets `X_ISSUE_REGISTER_SPLIT = 0`, so operands still arrive in the issue cycle.
+
+  Verified with sparkle and XCoreVSimd (`XCOREV_SIMD_ADD_SUB_AVG`, 30 instructions).
+
+  **CVA6 hardwires `commit.commit_kill = 0`**, so an ISAX instruction offloaded in the shadow of a trapping instruction executes twice (once before the flush, once after the handler returns). The glue keeps no ISAX state, so the repeated execution itself is harmless (sparkle passes 35/35). **Known limitation:** the orphaned result is not discarded — `cvxif_fu.sv` accepts every result and `scoreboard.sv` writes it to the entry with that transaction id, and a flush resets the scoreboard pointers. An orphan that returns after its id was handed out again overwrites an unrelated instruction's result. That takes an ISAX with a latency above the refetch time after the flush (a few cycles) plus a trap, interrupt or other flush; derived from the RTL, not reproduced in simulation, and not fixed (the wrapper gets no flush from the core).
+
+- `CORE=CV32E40PX` — the same, on **pristine upstream `x-heep/cv32e40px`** (`deps/cv32e40px`; transferred from esl-epfl, old URL redirects). Note which core: **not** CV32E40P (no X-interface) and **not** CV32E40X (a different core) — CV32E40PX is the CV32E40P derivative that adds CV-X-IF, used by X-HEEP. Same interface revision as CV32E40X, packaged as structs in `cv32e40px_core_v_xif_pkg`, so `tools/cvxif_sim/cvxif_coproc_e40px.sv` is a field-for-field unpack. Registered by `cores/CV32E40PX.py` (`CORE_CV32E40PX`). `X_NUM_RS = 3` there; both repo manifests are stale so `get_cvxif_core_filelist()` globs `rtl/`, skipping the latch regfile and the FPU wrapper.
+
+  One glue property exists for this core and holds for **all** cores: `cv32e40px_x_disp.sv` suppresses its RAW interlock with `(x_result_rd_i != rs)` and no `& x_result_valid_i`, so a stale held `rd` cancels the stall and a dependent instruction reads one writeback too early. The generator drives `x_result_rd_o`/`x_result_we_o` to zero while its result register is empty (5 gates; the spec leaves those fields undefined when invalid anyway). Two core patches are applied, in this order (`CV32E40PXSupport.get_core_patches()`): `core_patches/cv32e40px_xif_wb_priority.patch` keeps a CSR instruction's register write when a coprocessor result collides with it on the ALU write port, and `core_patches/cv32e40px_xif_result_handshake.patch` qualifies the interlock with the result handshake and treats a refused result as not handed over. The second patch is a diff against the tree the first one leaves; on its own it applies only with fuzz. CV32E40X and CVA6 are unaffected.
+
+Because both ends of CV-X-IF are handshakes, there is no need for decoupled/spawn writeback — the datasheet is open-ended (no `latest` on its entries = any stage; for `WrRD` that also means always coupled, whereas core datasheets bound it by their last stage), at zero hardware cost. Not expressible over CV-X-IF and rejected with a diagnostic: `RdPC`/`WrPC`, `RdRD`, `RdMem`/`WrMem`, `RdX`/`WrX`, `Multi*Mem`, `always` blocks, conditional `WrRD`, custom registers.
+
+Concurrency: the glue admits at the issue handshake and holds results until commit, so the ISAX pipelines: **2.4-2.5x** throughput on the core (5.62→2.33 and 6.62→2.67 cycles/offload) compared with admitting only committed instructions. A killed entry is simply dropped, since the ISAX has no state. Results go out at the stage that produces them, so instructions writing rd at different stages can return out of order. CV32E40PX (writes `result.rd`) and CVA6 (matches `result.id`) accept that; CV32E40X writes each result to the offloaded instruction in its WB stage without checking the id, so `CVXIFCoreSupport.requires_in_order_results()` makes `run_cvxif()` generate in-order result emission for it (`ooo_result=False`; `--in-order-result` on the generator's command line).
+
+Two CV32E40X behaviours the glue depends on: CSR instructions are offered on the issue interface too (`issue_valid = instr_valid && (illegal_insn || csr_en)`), and **every rejected instruction gets `commit_kill=1` without a pipeline flush** — so a kill must be honoured only for the buffered instruction's own id, never for "all newer".
+
+Four known CV32E40X issues, all core-side and all present in pristine upstream master HEAD; the simulation surfaced the first three, the fourth is from reading the RTL: (1) the `issue_resp` flags are not sticky, so an offloaded instruction lingering in ID loses its register writeback — a real bug, known upstream as open issue #941 with open PR #891 proposing the same fix, applied here as `core_patches/cv32e40x_xif_sticky_issue_resp.patch` (inert when `X_EXT=0`); (2) a store parked in EX re-issues its OBI transaction while a slow coprocessor blocks WB (124 write transactions for 54 stores) — not fixed, harmless by itself, but avoid non-idempotent MMIO write ports in test programs; (3) with such transfers outstanding `wb_ready` follows the bus response while `result_ready` ignored it, so an offloaded instruction consumed its result in a cycle where it could not leave WB and then waited forever — a deadlock with any memory slower than one cycle (such as the cocotb OBI->AXI4 adapter), fixed by `core_patches/cv32e40x_xif_result_ready_wb.patch` (inert when `X_EXT=0`); (4) an offloaded instruction that was accepted at issue and is then killed in ID (interrupt, NMI or debug entry while a multi-cycle instruction occupies EX) gets no commit transaction — the core generates commits from EX only (`cv32e40x_controller_fsm.sv`) — so its glue entry is never committed nor killed and the next offload waits on `issue_ready` forever; not fixed (needs a core patch that sends `commit_kill` on `kill_id`), not hit by the test programs, which take no interrupts.
 
 ### Configuration System
 
@@ -293,7 +325,7 @@ Rudimentary plugin architecture. `dispatch.py` walks `plugins/*/` looking for fi
 
 ### Error Codes (`error.py`)
 
-Stratified by component: USER_ERROR=1, INTERNAL_ERROR=2, TN=50+, LN=100+, SCAIEV=150+, PICOLIBC=190+, SIM=200+, LLVM=220+, LIBRELANE=230+.
+Stratified by component: USER_ERROR=1, INTERNAL_ERROR=2, TN=50+, LN=100+, SCAIEV=150+, PICOLIBC=190+, SIM=200+, LLVM=220+, LIBRELANE=230+, CVXIF=240+.
 
 ### Test Infrastructure
 
