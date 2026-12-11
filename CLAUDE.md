@@ -47,9 +47,9 @@ For CI, configuration is driven by environment variables mapped to Kconfig symbo
 | `LN_MAX_EXPLORED_II` | Upper bound for the explored II solutions (e.g. `4` → only II≤4; `0` = unbounded, heuristic fallback always kept) |
 | `LN_OPTY_OL2_MODEL` / `LN_OPTY_CUSTOM_MODEL_PATH` | Longnail optimization models |
 | `LN_PREDEFINED_SOLUTION_SELECTION` | Skip interactive solution selection |
-| `LN_DECOMPOSE_GRANULARITY` | Lane width(s) for `-decompose-wide-muls`, comma-separated candidates tried in order (`0` = off) |
+| `LN_DECOMPOSE_GRANULARITY` | Lane width(s) for `-decompose-wide-muls`, comma-separated candidates tried in order (`0` = off). Applied while preparing scheduling, so no effect with `PREPARED_MLIR_ENTRY_POINT`/`SOLUTION_MLIR_ENTRY_POINT` |
 | `LN_ILP_THREADS` | Threads for multi-threaded ILP backends (Gurobi, CP-SAT) via `-ilp-threads`; `0` = the CPUs in the process's affinity mask |
-| `LN_OPTIMIZE_SLOT_BINDINGS` / `LN_OPTIMIZE_SLOT_BINDINGS_TIMEOUT` | Run ILP slot-binding optimization (and its timeout). Runs right after scheduling over *all* candidate solutions and is written back into `scheduling_solutions_<n>.mlir` (+ `mrt_{before,after}_slot_binding_opt_<n>.txt` dumps). A `SOLUTION_MLIR_ENTRY_POINT` replay optimizes the selected solution during HW-gen instead, since the MLIR does not record whether its bindings were optimized |
+| `LN_OPTIMIZE_SLOT_BINDINGS` / `LN_OPTIMIZE_SLOT_BINDINGS_TIMEOUT` | Run ILP slot-binding optimization (and its timeout). Runs right after scheduling over *all* candidate solutions and is written back into `scheduling_solutions_<n>.mlir` (+ `mrt_{before,after}_slot_binding_opt_<n>.txt` dumps). A `SOLUTION_MLIR_ENTRY_POINT` replay optimizes the selected solution again during HW-gen, since the MLIR does not record whether its bindings were optimized; the replayed bindings are only a solver hint and the solve may time out, so a replay can end with a different binding |
 | `LN_VISUALIZE_MRT` | Print ASCII MRT of the selected solution during HW-gen (the before/after slot-binding dumps are always written next to the solutions MLIR) |
 | `LN_MERGE_PIPELINE_STAGES` / `LN_MERGE_PIPELINE_STAGES_SHARE_WINDOWS` | Share pipeline-boundary registers across the mutually-exclusive graphs of a sharing group (`-merge-pipeline-stages`); `SHARE_WINDOWS` also time-multiplexes them across the stages of one II window |
 | `LN_SPLITOP_GEN_TESTBENCH` | Also generate cocotb testbenches for split-op modules |
@@ -237,15 +237,14 @@ Each element: `[ssa_name, start_bit, end_bit, reversed, clean_name]`
 | NarrowPipelineStageRegisters | `-narrow-pipeline-stage-registers` | Shrink latency-0 pipeline-boundary registers to their used bits; after `-generate-isax-ports`, before `-merge-pipeline-stages` |
 | MergePipelineStages | `-merge-pipeline-stages` | Share latency-0 pipeline registers across the mutually-exclusive graphs of a sharing group (option `shareWindows`: also across one II window) |
 | VisualizeMRT | `-visualize-mrt` | ASCII dump of the Multi-Resource Table (splits `\|` vs instance boundaries `=`) |
-| ExportSplitOpYAML | `-export-splitop-yaml` | Emit per-segment YAML configs consumed by splitop-gen (option `outputDir`) |
-| LowerLILToHW | `-lower-lil-to-hw` | HLS: LIL → HW/comb/seq (SystemVerilog), emits full ISAX YAML with schedule |
+| LowerLILToHW | `-lower-lil-to-hw` | HLS: LIL → HW/comb/seq (SystemVerilog), emits full ISAX YAML with schedule, and one splitop-gen YAML config per shared/multi-cycle operator instance (option `splitopYAMLDir`) |
 | ExportSharingGroups | `-export-sharing-groups` | Export sharing group config |
 | ImportSharingGroups | `-import-sharing-groups` | Apply sharing group config |
 | PrintStats | `-print-stats` | Print area/critical-path estimates |
 
 ### splitop-gen (split-datapath operator SV generator)
 
-Python tool at `deps/splitop-gen/` that consumes the YAMLs emitted by `-export-splitop-yaml` and produces SystemVerilog modules matching the `hw.module.extern` declarations produced by LILToHW. Invoked automatically by `splitop.py` after `run_longnail`; outputs (plus the hand-written `rtl/*.sv` primitives) are appended to `filelist.f` so SCAIE-V picks them up.
+Python tool at `deps/splitop-gen/` that consumes the YAMLs emitted by `-lower-lil-to-hw` (`splitopYAMLDir`) and produces SystemVerilog modules matching the `hw.module.extern` declarations produced by LILToHW. Invoked automatically by `splitop.py` after `run_longnail`; outputs (plus the hand-written `rtl/*.sv` primitives) are appended to `filelist.f` so SCAIE-V picks them up.
 
 Runs whenever `LN_SCHED_ALGO_MI=y`. Per-operator opt-in/out for split datapath sharing is configured in Longnail's operator-type library, not via a Kconfig switch.
 

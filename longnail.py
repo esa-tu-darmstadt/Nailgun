@@ -182,7 +182,8 @@ def prepare_scheduling(out_dir, ln_path, isax_mlir, prepared_sched_mlir_file, da
     # from the already-decomposed graph, so every tile occupies one slot and
     # the allocation floor (maxSlotsNeeded) drops to one lane. "0" disables
     # the pass; the flag is then omitted.
-    decompose_granularity = kconfig_syms['LN_DECOMPOSE_GRANULARITY'].str_value
+    # Whitespace would split the list ("16, 12") into separate shell arguments.
+    decompose_granularity = "".join(kconfig_syms['LN_DECOMPOSE_GRANULARITY'].str_value.split())
     decompose_flags = [f"-decompose-wide-muls=granularity={decompose_granularity}"] \
         if decompose_granularity not in ("", "0") else []
 
@@ -275,7 +276,7 @@ def run_scheduling(out_dir, ln_path, critical_chains, prepared_sched_mlir_file, 
     ]
     # Only pass -ilp-threads when pinned (LN_ILP_THREADS > 0): 0 is Longnail's
     # own default (the CPUs in the process's affinity mask).
-    if 'LN_ILP_THREADS' in kconfig_syms and kconfig_syms['LN_ILP_THREADS'].str_value not in ("", "0"):
+    if kconfig_syms['LN_ILP_THREADS'].str_value not in ("", "0"):
         longnail_schedule_flags.append(f"-ilp-threads={kconfig_syms['LN_ILP_THREADS'].str_value}")
     if kconfig_syms['LN_DEBUG_SCHEDULING'].str_value == "y":
         longnail_schedule_flags.append("-debug-only=hw-sched")
@@ -311,10 +312,9 @@ def run_hw_gen(out_dir, ln_path, sched_sol_mlir_file, sched_sol_kconf_file, sche
     sol_selection_args = "forceUseMinIISolution=true" if force_min_II_solutions else f"solutionSelection={sol_selection_file}"
 
     # Commit to one scheduling solution per sharing group up front so downstream passes
-    # work on canonical, pre-selected IR. This must stay the FIRST pass: `schedule-lil`
-    # emits one candidate per explored II, and every pass below (the slot-binding ILP
-    # above all) would otherwise run once per candidate just to have all but the
-    # selected one erased right after.
+    # work on canonical, pre-selected IR. Longnail requires it before
+    # -materialize-instances and -lower-lil-to-hw; running it first also keeps the
+    # HW-gen slot-binding optimization below to the selected solution.
     longnail_hw_gen_flags = [f"-select-lil-solution=\"{sol_selection_args}\""]
 
     # A fresh schedule had its slot bindings optimized right after scheduling.
@@ -355,7 +355,7 @@ def run_hw_gen(out_dir, ln_path, sched_sol_mlir_file, sched_sol_kconf_file, sche
         "-materialize-predicates",
         "-prune-dead-stage-tails",
         "-generate-isax-ports",
-        "--narrow-pipeline-stage-registers",
+        "-narrow-pipeline-stage-registers",
         *merge_pipeline_stages_flags,
         "-canonicalize", "-cse",
         f"-lower-lil-to-hw=\"splitopYAMLDir={splitops_dir}\"",
@@ -441,8 +441,9 @@ def run_longnail(mlir_paths, datasheet, kconfig_syms, out_dir, iteration, critic
         sched_sol_mlir_file = prepared_sched_mlir_file
         sched_sol_kconf_file = os.path.join(os.path.dirname(sched_sol_mlir_file), "Kconfig_0")
         # The IR does not record whether the supplied MLIR's bindings were optimized, so
-        # optimize the selected solution during HW-gen. On already optimized bindings this
-        # only costs the solve.
+        # optimize the selected solution during HW-gen. The replayed bindings reach the
+        # solver only as a hint, which some backends ignore, and the solve may stop at
+        # its timeout: the result can differ from the run that produced the MLIR.
         optimize_in_hw_gen = optimize_slot_bindings
 
     print(" - Run HW generation")

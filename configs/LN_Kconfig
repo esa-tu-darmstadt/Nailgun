@@ -52,7 +52,12 @@ menu "Longnail HLS configuration"
 		  Requires W % N == 0; other multiplies are left untouched, as are ops
 		  already at or below N bits. At II=1 the tiles co-fire, so the slot
 		  count rises to match: it only pays when II may rise or when N matches
-		  a lane grid other operations already need.
+		  a lane grid other operations already need. The lane folding needs a
+		  resource-sharing scheduler and a multiplier marked allowSplit in the
+		  operator library; otherwise the pass only adds tiles and adders.
+
+		  Applied while preparing the scheduling problem, so it has no effect
+		  with PREPARED_MLIR_ENTRY_POINT or SOLUTION_MLIR_ENTRY_POINT.
 	config LN_SCHEDULE_TIMEOUT
 		int "Longnail scheduling timeout in seconds"
 		default 10
@@ -87,6 +92,7 @@ menu "Longnail HLS configuration"
 	config LN_ILP_THREADS
 		int "ILP solver threads (0 = the CPUs the process may use)"
 		default 0
+		range 0 4096
 		help
 		  Passed to the scheduler as -ilp-threads; applies to the
 		  multi-threaded backends (Gurobi, CP-SAT). 0 uses the CPUs in the
@@ -146,16 +152,25 @@ menu "Longnail HLS configuration"
 			  before/after is dumped next to the MLIR
 			  (mrt_{before,after}_slot_binding_opt_<n>.txt). A HW-gen run
 			  that replays a solutions MLIR (SOLUTION_MLIR_ENTRY_POINT)
-			  optimizes the selected solution instead, since the MLIR does
-			  not record whether its bindings were optimized.
+			  optimizes the selected solution again, since the MLIR does
+			  not record whether its bindings were optimized. The re-solve
+			  starts from the replayed bindings only as a solver hint
+			  (ignored by backends without hint support) and may stop at
+			  the timeout, so a replay can end with a different or worse
+			  binding than the run that produced the MLIR.
 		config LN_OPTIMIZE_SLOT_BINDINGS_TIMEOUT
 			depends on LN_OPTIMIZE_SLOT_BINDINGS
 			int "Slot-binding optimization timeout (seconds)"
 			default 10
 		config LN_VISUALIZE_MRT
 			depends on LN_SCHED_ALGO_MI
-			bool "Print ASCII MRT visualization of the selected solution during HW-gen (before/after a HW-gen slot-binding optimization)"
+			bool "Print ASCII MRT of the selected solution during HW-gen"
 			default n
+			help
+			  Prints the MRT after solution selection, and again after the
+			  slot-binding optimization when HW-gen runs it (replayed
+			  solutions MLIR). The dumps around the post-scheduling
+			  optimization are always written next to the solutions MLIR.
 		config LN_SPLITOP_GEN_TESTBENCH
 			depends on LN_SCHED_ALGO_MI
 			bool "Also generate cocotb testbenches for split-op modules"
