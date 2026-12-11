@@ -4,6 +4,7 @@ import gzip
 import os
 import sys
 import concurrent.futures
+import contextlib
 import threading
 import shutil
 import re
@@ -49,7 +50,9 @@ def find_cvxif_cores():
     def callback(res, _file_path):
         names.update(kconf_name[len("CORE_"):] for kconf_name, _, core_support in res
                      if core_support.uses_cvxif())
-    scaiev._collect_available_cores(callback)
+    # The core registry looks for cores/ in the working directory.
+    with contextlib.chdir(parent_folder):
+        scaiev._collect_available_cores(callback)
     return names
 
 # The results summary prints these cores as a table of their own.
@@ -298,7 +301,8 @@ class CoreFeature(Flag):
     Always = auto()
 
     # Only basic functionality required for arithmetic ISAXes (includes semi-coupled):
-    # RdInstr, RdRS1/2, RdFlush, Rd/WrStall, WrRD. This is all a CV-X-IF attached ISAX can use.
+    # RdInstr, RdRS1/2, RdFlush, Rd/WrStall, WrRD. A CV-X-IF attached ISAX can use these
+    # except RdFlush, which Longnail does not generate for any of the test ISAXes.
     NONE = 0
     # What every SCAIE-V integrated core adds to that (custom registers via SCAL)
     BASE = PC | CustomRegs

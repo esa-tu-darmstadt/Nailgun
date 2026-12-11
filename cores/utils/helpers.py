@@ -31,25 +31,31 @@ def read_flist(path, variables = None):
     """Read a simulator file list (`.f` / `.flist`).
 
     Returns (sources, include dirs, defines) in file order, without duplicate
-    sources. `${NAME}` is replaced from `variables`, nested lists (`-F`/`-f`)
-    are followed, and comments (`//`, `#`) and other options are skipped.
+    sources. `${NAME}` is replaced from `variables`; a name missing there is a
+    ValueError. Nested lists are followed, `-F` relative to the list that
+    names it and `-f` relative to the working directory, as simulators do.
+    Comments (`//`, `#`) and other options are skipped.
     """
     variables = variables or {}
     srcs, incdirs, defines = [], [], []
 
-    def expand(text):
-        return re.sub(r"\$\{(\w+)\}", lambda m: variables.get(m.group(1), m.group(0)), text)
-
     def read(flist):
+        def expand(match):
+            if match.group(1) not in variables:
+                raise ValueError(f"{flist}: undefined variable {match.group(0)}")
+            return variables[match.group(1)]
+
         for line in read_file_lines(flist):
-            line = expand(line)
             if line.startswith(("//", "#")):
                 continue
+            line = re.sub(r"\$\{(\w+)\}", expand, line)
             if line.startswith("+incdir+"):
                 incdirs.append(line[len("+incdir+"):].rstrip("/"))
             elif line.startswith("+define+"):
                 defines.extend(d for d in line[len("+define+"):].split("+") if d)
-            elif line.startswith(("-F ", "-f ")):
+            elif line.startswith("-F "):
+                read(os.path.join(os.path.dirname(flist), line[3:].strip()))
+            elif line.startswith("-f "):
                 read(line[3:].strip())
             elif line.startswith(("+", "-")):
                 continue

@@ -109,6 +109,7 @@ EXTRA_ARGS+=-Wno-BLKANDNBLK -Wno-fatal
         """Expand CVA6's own manifest (`core/Flist.cva6`). It uses
         ${CVA6_REPO_DIR}/${HPDCACHE_DIR}/${TARGET_CFG} and nests further lists
         with -F, so expand it properly rather than guessing a source list."""
+        core_dir = os.path.abspath(core_dir)
         env = {"CVA6_REPO_DIR": core_dir,
                "HPDCACHE_DIR": os.path.join(core_dir, "core", "cache_subsystem", "hpdcache"),
                "TARGET_CFG": TARGET_CFG}

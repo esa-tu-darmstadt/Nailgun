@@ -3,8 +3,8 @@
 attached over the CORE-V-XIF eXtension interface instead of being spliced into
 the pipeline by SCAIE-V.
 
-run_cvxif() plays run_scaiev()'s role: it populates `out_dir/<core>/` with a
-self-contained integrated design —
+run_cvxif() plays run_scaiev()'s role: it populates `out_dir/<core>/` with
+the integrated design —
 
   1. a copy of the pristine upstream core checkout (deps/ stays untouched),
   2. required core patches applied to that copy,
@@ -12,6 +12,7 @@ self-contained integrated design —
      YAML, plus the core's static coprocessor wrapper around it,
   4. the per-core top (core + coprocessor on the interface),
   5. a `filelist.f` (sources, +incdir+, +define+) for downstream consumers.
+     It also lists the ISAX sources, which stay in `out_dir`.
 
 Simulation is the regular cocotb flow (simulation.py): each top presents the
 interface of the corresponding SCAIE-V top, so SCAIE-V's own `testbench`
@@ -73,7 +74,8 @@ config CVXIF_INPUT_BUFFER
       cycle. Set this to put a one-entry buffer in between: it decouples
       the core's ID stage from the ISAX pipeline (non-ISAX instructions
       behind an ISAX one keep flowing while stage 0 is occupied) at the
-      cost of ~125 register bits and a cycle of latency.
+      cost of a cycle of latency and a register for the instruction's id,
+      destination, decode and the operands it reads.
 """
 
     def get_core_srcs(self, scal_sources, core_dir):
@@ -83,25 +85,18 @@ config CVXIF_INPUT_BUFFER
         Also the cocotb contract (simulation.py): `get_tb_wrapper_files()` names
         the `testbench` wrapper, one of SCAIE-V's (relative to its maketop dir,
         like every SCAIE-V core) -- the tops present the interface of the
-        corresponding SCAIE-V top for that. A core that does not provide one
-        yet can still be synthesized: the tb fields stay empty, which
-        simulation.run_tb refuses. `scal_sources` is ignored (no SCAL).
+        corresponding SCAIE-V top for that. `scal_sources` is ignored (no SCAL).
         Entries outside the integrated tree (../ISAX_*.sv, ../splitop_*.sv)
         are dropped: both the synthesis plugins and simulation.py glob the
         out_dir-level ISAX sources themselves.
         """
         filelist = os.path.join(core_dir, "filelist.f")
         if not os.path.isfile(filelist):
-            raise NotImplementedError(
-                f"{type(self).__name__}: no {filelist} — run_cvxif must run "
-                f"first")
+            error.exit_error(f"{type(self).__name__}: no {filelist}; run_cvxif writes it "
+                             f"and has to run first", error.INTERNAL_ERROR)
         srcs, incdirs, defines = read_flist(filelist)
         srcs = [s for s in srcs if not s.startswith("..")]
-        try:
-            tb_srcs = list(self.get_tb_wrapper_files())
-        except NotImplementedError:
-            tb_srcs = []
-        return (tb_srcs, srcs, "testbench" if tb_srcs else "", self.get_top_module(),
+        return (self.get_tb_wrapper_files(), srcs, "testbench", self.get_top_module(),
                 incdirs, defines, self.get_sim_makefile_args())
 
     # ---- CV-X-IF hooks ----------------------------------------------------
@@ -155,10 +150,6 @@ config CVXIF_INPUT_BUFFER
         `core_dir`.
         """
         raise NotImplementedError
-
-
-def _kconf_y(kconf_syms, name) -> bool:
-    return name in kconf_syms and kconf_syms[name].str_value == "y"
 
 
 def _require_pristine_checkout(core_src):
@@ -230,7 +221,7 @@ def run_cvxif(core, isax_desc, isax_name, out_dir, kconf_syms):
             target_dir,
             None if isax_name is None else os.path.abspath(isax_desc),
             isax_name,
-            input_buffer=_kconf_y(kconf_syms, "CVXIF_INPUT_BUFFER"),
+            input_buffer=kconf_syms["CVXIF_INPUT_BUFFER"].str_value == "y",
             ooo_result=not core_support.requires_in_order_results())
     except cvxif_glue_gen.GlueError as e:
         error.exit_error(f"CV-X-IF glue generation failed: {e}", error.CVXIF_BASE + 2)
