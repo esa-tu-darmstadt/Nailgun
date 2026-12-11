@@ -146,8 +146,6 @@
 
           # # commercial ILP solver
           my_gurobi
-          # program to find MWC
-          cliquer
 
           # # HW synthesis tools
           # DANGER: librelane adds its own python environment to the path.
