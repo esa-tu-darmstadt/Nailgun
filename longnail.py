@@ -237,16 +237,6 @@ def optimize_slot_bindings_after_scheduling(out_dir, ln_path, sched_sol_mlir_fil
     dump_mrt("after")
 
 
-def map_heuristic_to_ln_arg(kconfig_syms):
-    if kconfig_syms['LN_HEURISTICS_MAX_CLIQUE'].str_value == "y":
-        return 1
-    if kconfig_syms['LN_HEURISTICS_PATH_BASED'].str_value == "y":
-        return 2
-    if kconfig_syms['LN_HEURISTICS_MODULO_SDC'].str_value == "y":
-        return 3
-    assert kconfig_syms['LN_HEURISTICS_NONE'].str_value == "y"
-    return 0
-
 def run_scheduling(out_dir, ln_path, critical_chains, prepared_sched_mlir_file, sched_sol_mlir_file, sched_sol_kconf_file, iteration, kconfig_syms, show_ln_output):
     verbose = "false"
     if kconfig_syms['LN_VERBOSE_SCHEDULING'].str_value == "y":
@@ -276,8 +266,11 @@ def run_scheduling(out_dir, ln_path, critical_chains, prepared_sched_mlir_file, 
         align_wrrd = 'true' if kconfig_syms['LN_ALIGN_SHARING_GROUP_WRRD'].str_value == 'y' else 'false'
         align_wrrd_opt = f" alignSharingGroupWrRD={align_wrrd}"
 
+    use_modulo_sdc = 'true' if kconfig_syms['LN_USE_MODULO_SDC'].str_value == 'y' else 'false'
+    only_modulo_sdc = 'true' if kconfig_syms['LN_ONLY_MODULO_SDC'].str_value == 'y' else 'false'
+
     longnail_schedule_flags = [
-        f"-schedule-lil=\"chainPaths={chains_yaml_path} clockTime={kconfig_syms['LN_CLOCK_PERIOD'].str_value} solver={ilp_solver} useHeuristicAlternative={map_heuristic_to_ln_arg(kconfig_syms)} onlyUseHeuristic={'true' if kconfig_syms['LN_USE_ONLY_HEURISTICS'].str_value == 'y' else 'false'} schedulingTimeout={kconfig_syms['LN_SCHEDULE_TIMEOUT'].str_value} schedRefineTimeout={kconfig_syms['LN_REFINE_TIMEOUT'].str_value} solSelKconfPath={sched_sol_kconf_file} verbose={verbose}{max_ii_opt}{align_wrrd_opt}\"",
+        f"-schedule-lil=\"chainPaths={chains_yaml_path} clockTime={kconfig_syms['LN_CLOCK_PERIOD'].str_value} solver={ilp_solver} useModuloSDC={use_modulo_sdc} onlyUseModuloSDC={only_modulo_sdc} schedulingTimeout={kconfig_syms['LN_SCHEDULE_TIMEOUT'].str_value} schedRefineTimeout={kconfig_syms['LN_REFINE_TIMEOUT'].str_value} solSelKconfPath={sched_sol_kconf_file} verbose={verbose}{max_ii_opt}{align_wrrd_opt}\"",
         f"-lat-1-ops-latch-inputs={lat_1_ops_latch_inputs}",
         f"-o {sched_sol_mlir_file}",
     ]

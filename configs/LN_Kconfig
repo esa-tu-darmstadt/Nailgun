@@ -92,22 +92,19 @@ menu "Longnail HLS configuration"
 		depends on !LN_FORCE_MIN_II_SOLUTIONS
 		string "Longnail apply predefined solution selection"
 	menu "Scheduling Algorithm"
-		choice
-			prompt "Heuristics"
-			default LN_HEURISTICS_NONE
-		config LN_HEURISTICS_NONE
-			bool "None"
-		config LN_HEURISTICS_MAX_CLIQUE
-			bool "Max Clique"
-		config LN_HEURISTICS_PATH_BASED
-			bool "Max Area Common Subsequence"
-		config LN_HEURISTICS_MODULO_SDC
-			bool "Modulo SDC"
-		endchoice
-		config LN_USE_ONLY_HEURISTICS
-			depends on !LN_HEURISTICS_NONE
-			bool "Run only Heuristic"
+		config LN_USE_MODULO_SDC
+			bool "Add a Modulo SDC solution"
 			default n
+			help
+			  Passes useModuloSDC to -schedule-lil: a Modulo SDC schedule is
+			  added as solution 1, after the heuristic fallback (solution 0)
+			  and ahead of the ILP-derived solutions.
+		config LN_ONLY_MODULO_SDC
+			depends on LN_USE_MODULO_SDC
+			bool "Skip the ILP solves (only the fallback and Modulo SDC)"
+			default n
+			help
+			  Passes onlyUseModuloSDC to -schedule-lil.
 		config LN_SCHED_ALGO_MS
 			bool "Modulo Scheduling"
 			default n
@@ -116,7 +113,7 @@ menu "Longnail HLS configuration"
 			bool "Predicate-aware"
 			default n
 		config LN_SCHED_ALGO_RA
-			depends on LN_SCHED_ALGO_MS && LN_HEURISTICS_NONE
+			depends on LN_SCHED_ALGO_MS && !LN_USE_MODULO_SDC
 			bool "Resource-aware"
 			default n
 		config LN_SCHED_ALGO_MI
