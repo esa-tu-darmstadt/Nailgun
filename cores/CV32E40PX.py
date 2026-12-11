@@ -1,8 +1,7 @@
 import glob
 import os
 
-from cores.utils.helpers import (CV32E40_SIM_MAKEFILE_ARGS, CV32E40X_TB_ENV_VARS,
-                                 CV32E40X_TB_WRAPPER_FILES)
+from cores.utils.cv32e40_testbench import CV32E40Testbench
 from cvxif import CVXIFCoreSupport
 from scaiev import CoreExtensions
 
@@ -31,7 +30,7 @@ from scaiev import CoreExtensions
 CV32E40PX_DIR = os.path.join("deps", "cv32e40px")
 
 
-class CV32E40PXSupport(CVXIFCoreSupport):
+class CV32E40PXSupport(CV32E40Testbench, CVXIFCoreSupport):
     def copy_blacklist(self) -> list[str]:
         return [os.path.join(CV32E40PX_DIR, p)
                 for p in (".git", "ci", "docs", "example_tb", "util", "sva")]
@@ -78,15 +77,6 @@ class CV32E40PXSupport(CVXIFCoreSupport):
     def get_top_module(self) -> str:
         # The interface of SCAIE-V's maketop top, module name included.
         return "top"
-
-    def get_tb_wrapper_files(self) -> list[str]:
-        return list(CV32E40X_TB_WRAPPER_FILES)
-
-    def get_tb_env_vars(self, kconf_syms) -> list[str]:
-        return list(CV32E40X_TB_ENV_VARS)
-
-    def get_sim_makefile_args(self) -> dict[str, str]:
-        return dict(CV32E40_SIM_MAKEFILE_ARGS)
 
     def get_cvxif_core_filelist(self, core_dir):
         """Both of the repo's manifests (Bender.yml, src_files.yml) are stale

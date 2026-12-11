@@ -1,7 +1,7 @@
 import os
 
-from cores.utils.helpers import (CV32E40_SIM_MAKEFILE_ARGS, CV32E40X_TB_ENV_VARS,
-                                 CV32E40X_TB_WRAPPER_FILES, read_flist)
+from cores.utils.cv32e40_testbench import CV32E40Testbench
+from cores.utils.helpers import read_flist
 from cvxif import CVXIFCoreSupport
 from scaiev import CoreExtensions
 
@@ -25,7 +25,7 @@ from scaiev import CoreExtensions
 CV32E40X_UPSTREAM_DIR = os.path.join("deps", "cv32e40x")
 
 
-class CV32E40XUpstreamSupport(CVXIFCoreSupport):
+class CV32E40XUpstreamSupport(CV32E40Testbench, CVXIFCoreSupport):
     def copy_blacklist(self) -> list[str]:
         # sva/ stays: the manifest +incdir+'s it (harmless with
         # COREV_ASSERT_OFF, but the filelist should not dangle).
@@ -78,15 +78,6 @@ class CV32E40XUpstreamSupport(CVXIFCoreSupport):
     def get_top_module(self) -> str:
         # The interface of SCAIE-V's maketop top, module name included.
         return "top"
-
-    def get_tb_wrapper_files(self) -> list[str]:
-        return list(CV32E40X_TB_WRAPPER_FILES)
-
-    def get_tb_env_vars(self, kconf_syms) -> list[str]:
-        return list(CV32E40X_TB_ENV_VARS)
-
-    def get_sim_makefile_args(self) -> dict[str, str]:
-        return dict(CV32E40_SIM_MAKEFILE_ARGS)
 
     def filter_synthesis_core_srcs(self, core_srcs, core_dir) -> list[str]:
         # The upstream manifest lists simulation-only RVFI files

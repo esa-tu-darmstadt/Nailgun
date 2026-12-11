@@ -1,12 +1,12 @@
 import os
 
 from scaiev import CoreSupport, CoreExtensions
-from cores.utils.helpers import (CV32E40_SIM_MAKEFILE_ARGS, CV32E40X_TB_ENV_VARS,
-                                 CV32E40X_TB_WRAPPER_FILES, read_flist)
+from cores.utils.cv32e40_testbench import CV32E40Testbench
+from cores.utils.helpers import read_flist
 
 import yaml
 
-class CV32E40_Support(CoreSupport):
+class CV32E40_Support(CV32E40Testbench, CoreSupport):
     def copy_blacklist(self) -> list[str]:
         return [
             # CV32E40P
@@ -18,9 +18,6 @@ class CV32E40_Support(CoreSupport):
         pass
     def get_extensions(self) -> CoreExtensions:
         return CoreExtensions(['I','M','Zicsr'], "ilp32", 32)
-
-    def get_tb_env_vars(self, kconf_syms) -> list[str]:
-        return list(CV32E40X_TB_ENV_VARS)
 
     def get_linker_file(self) -> str:
         return self._get_linker_file("CV32E40X")
@@ -44,7 +41,7 @@ class CV32E40XSupport(CV32E40_Support):
         defines = [
             "COREV_ASSERT_OFF"
         ]
-        return list(CV32E40X_TB_WRAPPER_FILES), core_srcs + ["cv32e40x_top.sv"] + scal_sources, "testbench", "top", include_dirs, defines, dict(CV32E40_SIM_MAKEFILE_ARGS)
+        return self.get_tb_wrapper_files(), core_srcs + ["cv32e40x_top.sv"] + scal_sources, "testbench", "top", include_dirs, defines, self.get_sim_makefile_args()
 
 class CV32E40PSupport(CV32E40_Support):
     def has_isax_support(self) -> bool:
@@ -65,7 +62,7 @@ class CV32E40PSupport(CV32E40_Support):
             # "COREV_ASSERT_OFF"
         ]
         include_dirs = prj_desc["cv32e40p"]["incdirs"]
-        return list(CV32E40X_TB_WRAPPER_FILES), core_srcs + ["cv32e40p_top.sv"] + scal_sources, "testbench", "top", include_dirs, defines, dict(CV32E40_SIM_MAKEFILE_ARGS)
+        return self.get_tb_wrapper_files(), core_srcs + ["cv32e40p_top.sv"] + scal_sources, "testbench", "top", include_dirs, defines, self.get_sim_makefile_args()
 
 def get_supported_cores():
     return [
