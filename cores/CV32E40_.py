@@ -2,7 +2,8 @@ import os
 
 from scaiev import CoreSupport, CoreExtensions
 from cores.utils.cv32e40_testbench import CV32E40Testbench
-from cores.utils.helpers import drop_cv32e40x_sim_srcs, read_flist
+from cores.utils.cv32e40x_synthesis import CV32E40XSynthesisSources
+from cores.utils.helpers import read_flist
 
 import yaml
 
@@ -24,7 +25,10 @@ class CV32E40_Support(CV32E40Testbench, CoreSupport):
     def get_specific_startup_file(self) -> str:
         return self._get_specific_startup_file("CV32E40X")
 
-class CV32E40XSupport(CV32E40_Support):
+# The top's cv32e40x_core_log and the wrapper's ex_wb_pipe relay feeding it
+# are simulation-only too; SCAIE-V's top template and the fork's
+# cv32e40x_scaiev_wrapper.sv guard them with `ifndef SYNTHESIS.
+class CV32E40XSupport(CV32E40XSynthesisSources, CV32E40_Support):
     def has_isax_support(self) -> bool:
         return True
     def get_longnail_datasheet_name(self) -> str:
@@ -42,12 +46,6 @@ class CV32E40XSupport(CV32E40_Support):
             "COREV_ASSERT_OFF"
         ]
         return self.get_tb_wrapper_files(), core_srcs + ["cv32e40x_top.sv"] + scal_sources, "testbench", "top", include_dirs, defines, self.get_sim_makefile_args()
-
-    def filter_synthesis_core_srcs(self, core_srcs, core_dir) -> list[str]:
-        # The remaining simulation-only constructs (the top's cv32e40x_core_log
-        # and the wrapper's ex_wb_pipe relay feeding it) are `ifndef SYNTHESIS
-        # in SCAIE-V's top template and the fork's cv32e40x_scaiev_wrapper.sv.
-        return drop_cv32e40x_sim_srcs(core_srcs, "CV32E40X")
 
 class CV32E40PSupport(CV32E40_Support):
     def has_isax_support(self) -> bool:
