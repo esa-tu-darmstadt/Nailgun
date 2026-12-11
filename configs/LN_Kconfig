@@ -164,11 +164,11 @@ menu "Longnail HLS configuration"
 	config LN_MERGE_PIPELINE_STAGES
 		depends on LN_SCHED_ALGO_MI
 		bool "Share pipeline registers across mutually-exclusive graphs"
-		default n
+		default y
 	config LN_MERGE_PIPELINE_STAGES_SHARE_WINDOWS
 		depends on LN_MERGE_PIPELINE_STAGES
 		bool "Also time-multiplex pipeline registers across the stages of one II window"
-		default n
+		default y
 	menu "Debugging"
 		config LN_ALWAYS_SHOW_OUTPUT
 			bool "Always show the full output of Longnail invocations"
