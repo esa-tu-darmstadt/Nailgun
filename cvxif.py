@@ -22,11 +22,11 @@ import os
 import shlex
 import shutil
 import subprocess
-import sys
 
 import error
 import run_cmd
 import scaiev
+from cores.utils.helpers import read_flist
 from scaiev import CoreSupport
 
 
@@ -62,6 +62,20 @@ class CVXIFCoreSupport(CoreSupport):
     def get_tb_env_vars(self, kconf_syms) -> list[str]:
         return []
 
+    def get_kconfig_fragment(self, kconf_name: str) -> str:
+        return f"""
+config CVXIF_INPUT_BUFFER
+    bool "CV-X-IF: buffer between the issue handshake and stage 0"
+    default n
+    depends on {kconf_name}
+    help
+      By default the glue admits an instruction to stage 0 in its issue
+      cycle. Set this to put a one-entry buffer in between: it decouples
+      the core's ID stage from the ISAX pipeline (non-ISAX instructions
+      behind an ISAX one keep flowing while stage 0 is occupied) at the
+      cost of ~125 register bits and a cycle of latency.
+"""
+
     def get_core_srcs(self, scal_sources, core_dir):
         """Synthesis-consumer contract (the synthesis plugins): sources of
         the integrated design from the filelist.f run_cvxif wrote.
@@ -81,20 +95,8 @@ class CVXIFCoreSupport(CoreSupport):
             raise NotImplementedError(
                 f"{type(self).__name__}: no {filelist} — run_cvxif must run "
                 f"first")
-        srcs, incdirs, defines = [], [], []
-        with open(filelist) as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                if line.startswith("+define+"):
-                    defines.append(line[len("+define+"):])
-                elif line.startswith("+incdir+"):
-                    incdirs.append(line[len("+incdir+"):])
-                elif line.startswith(".."):
-                    continue
-                else:
-                    srcs.append(line)
+        srcs, incdirs, defines = read_flist(filelist)
+        srcs = [s for s in srcs if not s.startswith("..")]
         try:
             tb_srcs = list(self.get_tb_wrapper_files())
         except NotImplementedError:
@@ -110,9 +112,8 @@ class CVXIFCoreSupport(CoreSupport):
 
     def get_coproc_wrapper(self) -> str:
         """The static wrapper (tools/cvxif_sim/cvxif_coproc_<core>.sv) that
-        binds the generated `cvxif_glue` to this core's interface flavour. Its
-        module name equals its file name; the top instantiates it through the
-        CVXIF_COPROC define."""
+        binds the generated `cvxif_glue` to this core's interface flavour. The
+        core's top (get_top_files) instantiates it."""
         raise NotImplementedError
 
     def requires_in_order_results(self) -> bool:
@@ -185,23 +186,20 @@ def _apply_core_patch(target_dir, patch_file):
                 f"Could not apply CV-X-IF core patch {patch_file}", error.CVXIF_BASE + 1)
 
 
-def run_cvxif(core, isax_desc, out_dir, kconf_syms):
+def run_cvxif(core, isax_desc, isax_name, out_dir, kconf_syms):
+    """Integrate the ISAX `isax_name` (module `ISAX_<isax_name>` in `out_dir`),
+    described by the Longnail YAML `isax_desc`, into `core`. `isax_name` None
+    builds the core with nothing attached: a CPU-only baseline in which every
+    custom encoding traps as illegal."""
     print("Invoking CV-X-IF integration:")
     core_support = scaiev.get_core_support(core)
     target_dir = os.path.abspath(f"{out_dir}/{core}")
     os.makedirs(target_dir, exist_ok=True)
 
-    isax_desc = os.path.abspath(isax_desc)
-    isax_file = os.path.basename(isax_desc)
-    # NO_ISAX entry point (entrypoint.py hands us its empty NO_ISAX.yaml):
-    # no glue to generate, the top ties the interface off instead.
-    no_isax = (isax_file == "NO_ISAX.yaml")
-    if no_isax:
-        isax_name = None
-    elif isax_file.startswith("ISAX_") and isax_file.endswith(".yaml"):
-        isax_name = isax_file[len("ISAX_"):-len(".yaml")]
-    else:
-        error.exit_error(f"Unexpected ISAX YAML name '{isax_file}' (want ISAX_<name>.yaml)",
+    # The glue's datapath, operand and result ports are 32 bit wide.
+    xlen = core_support.get_extensions().xlen
+    if xlen != 32:
+        error.exit_error(f"CV-X-IF integration supports RV32 cores only; {core} is RV{xlen}",
                          error.CVXIF_BASE)
 
     # 1. Copy the pristine upstream core into the output tree.
@@ -216,32 +214,31 @@ def run_cvxif(core, isax_desc, out_dir, kconf_syms):
     for patch in core_support.get_core_patches():
         _apply_core_patch(target_dir, patch)
 
-    # 3. Glue generated from the Longnail ISAX YAML, plus the core's static
-    #    coprocessor wrapper around it. Without an ISAX there is nothing to
-    #    attach: the top ties the interface off itself when CVXIF_COPROC is
-    #    not defined (a CPU-only baseline design).
-    if no_isax:
-        print(" - NO_ISAX: nothing on the interface (the top ties it off)")
+    # 3. Glue generated from the Longnail ISAX YAML -- without an ISAX, glue
+    #    that accepts no instruction -- plus the core's static coprocessor
+    #    wrapper around it. Imported here: simulation.py copies this module
+    #    into the cocotb run directory for the core modules, without tools/.
+    from tools import cvxif_glue_gen
+    if isax_name is None:
+        print(" - No ISAX: generating CV-X-IF glue that accepts no instruction")
     else:
-        glue_args = []
-        # Out-of-order emission and the input-buffer bypass are the generator's defaults;
-        # only the opt-outs are passed. Out-of-order emission also falls back on its own
-        # for an ISAX that observes the interface after its WrRD.
-        if core_support.requires_in_order_results():
-            glue_args.append("--in-order-result")
-        if _kconf_y(kconf_syms, "CVXIF_INPUT_BUFFER"):
-            glue_args.append("--input-buffer")
         print(f" - Generating CV-X-IF glue for ISAX '{isax_name}'")
-        glue_cmd = [sys.executable, os.path.join("tools", "cvxif_glue_gen.py"),
-                    *glue_args, isax_desc, "-o", target_dir]
-        run_cmd.run(".", shlex.join(glue_cmd),
-                    "CV-X-IF glue generation failed", error.CVXIF_BASE + 2)
-        shutil.copy(core_support.get_coproc_wrapper(), target_dir)
+    try:
+        # Out-of-order emission falls back on its own for an ISAX that
+        # observes the interface after its WrRD.
+        glue = cvxif_glue_gen.generate(
+            target_dir,
+            None if isax_name is None else os.path.abspath(isax_desc),
+            isax_name,
+            input_buffer=_kconf_y(kconf_syms, "CVXIF_INPUT_BUFFER"),
+            ooo_result=not core_support.requires_in_order_results())
+    except cvxif_glue_gen.GlueError as e:
+        error.exit_error(f"CV-X-IF glue generation failed: {e}", error.CVXIF_BASE + 2)
+    integration_srcs = [glue, shutil.copy(core_support.get_coproc_wrapper(), target_dir)]
 
     # 4. The top: core + coprocessor on the interface.
-    top_files = [os.path.abspath(f) for f in core_support.get_top_files()]
-    for top in top_files:
-        shutil.copy(top, target_dir)
+    for top in core_support.get_top_files():
+        integration_srcs.append(shutil.copy(top, target_dir))
 
     # 5. Optional core+ISAX-config specific source patches (SCV_POST_PATCH,
     #    colon-separated) — the same knob run_scaiev honors, applied to the
@@ -255,28 +252,15 @@ def run_cvxif(core, isax_desc, out_dir, kconf_syms):
     # 6. File list for downstream consumers (simulation/synthesis).
     core_srcs, incdirs, defines = core_support.get_cvxif_core_filelist(target_dir)
 
-    # Glue, coprocessor wrapper and the copied top(s).
-    glue_srcs = sorted(os.path.basename(f)
-                       for f in glob.glob(os.path.join(target_dir, "cvxif_*.sv")))
+    # Glue, coprocessor wrapper and top(s): the files this run put there.
+    glue_srcs = [os.path.relpath(p, target_dir) for p in integration_srcs]
     # The coprocessor datapath: ISAX SV + any split-datapath operator modules.
     out_dir_abs = os.path.abspath(out_dir)
     isax_srcs = []
-    if not no_isax:
+    if isax_name is not None:
         isax_srcs = [os.path.join(out_dir_abs, f"ISAX_{isax_name}.sv")]
         isax_srcs += sorted(glob.glob(os.path.join(out_dir_abs, "split*.sv")))
         isax_srcs = [os.path.relpath(p, target_dir) for p in isax_srcs]
-
-    # The tops instantiate the coprocessor named by the CVXIF_COPROC macro and
-    # tie the interface off without it -- so a stale wrapper from an earlier
-    # run must not end up in the file list next to the right one.
-    coproc = [f for f in glue_srcs if f.startswith("cvxif_coproc_")]
-    if not no_isax:
-        wrapper = os.path.basename(core_support.get_coproc_wrapper())
-        if coproc != [wrapper]:
-            error.exit_error(f"CV-X-IF: expected only the coprocessor wrapper {wrapper} "
-                             f"in {target_dir}, found {coproc}",
-                             error.CVXIF_BASE + 4)
-        defines = defines + [f"CVXIF_COPROC={wrapper[:-len('.sv')]}"]
 
     filelist = os.path.join(target_dir, "filelist.f")
     missing = [s for s in core_srcs + glue_srcs + isax_srcs
@@ -294,5 +278,5 @@ def run_cvxif(core, isax_desc, out_dir, kconf_syms):
 
     print(f" - CV-X-IF integrated design in {os.path.relpath(target_dir)} "
           f"({len(core_srcs)} core + {len(glue_srcs)} glue sources, filelist.f)")
-    if no_isax:
+    if isax_name is None:
         print(" - No ISAX attached: CPU-only baseline")

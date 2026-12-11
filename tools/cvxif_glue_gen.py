@@ -30,7 +30,7 @@ What the glue does
    forbids speculative results, not speculative execution.  Every in-flight
    entry tracks its own commit, and a ``commit_kill`` for its id drops it in
    place.  The ISAX has no architectural state, so nothing has to be rolled
-   back and ``RdFlush`` is tied to 0.
+   back and the ISAX is not told (``RdFlush`` is not provided).
 
 4. **Shadow pipeline.**  A rigid in-order pipeline of ``LMAX+1`` stages (the
    stages the ISAX actually uses, i.e. the virtual datasheet's pipeline)
@@ -59,16 +59,19 @@ What the glue does
 
 Not supported (see the datasheet header for the reasoning): ``RdPC``/``WrPC``,
 ``RdRD``, ``RdMem``/``WrMem``, ``RdX``/``WrX`` (``XRd``/``XWr`` in the ISAX
-YAML), ``MultiRdMem``/``MultiWrMem``,
+YAML), ``MultiRdMem``/``MultiWrMem``, ``RdFlush``,
 ``always`` blocks, data-dependent ``WrRD`` valid, and custom registers.  Each
 is reported with a diagnostic instead of being silently mis-generated.
 
 Usage
 -----
-    tools/cvxif_glue_gen.py outputs/run_N/ISAX_FOO.yaml -o outputs/run_N
+    tools/cvxif_glue_gen.py outputs/run_N/ISAX_FOO.yaml --isax-name FOO -o outputs/run_N
+    tools/cvxif_glue_gen.py --no-isax -o outputs/run_N
 
-The ISAX YAML is the only input: the ports of the ``ISAX_<name>`` module follow
-from its schedule entries.
+The ISAX YAML and the ISAX's name are the only inputs: the module is
+``ISAX_<name>`` and its ports follow from the schedule entries.  ``--no-isax``
+writes a ``cvxif_glue`` with the same ports that accepts no instruction, for a
+design without an ISAX.
 """
 
 from __future__ import annotations
@@ -106,16 +109,12 @@ class IsaxDesc:
     instructions: list[Instruction]
 
 
-def parse_isax_yaml(path: str) -> IsaxDesc:
+def parse_isax_yaml(path: str, name: str) -> IsaxDesc:
+    """Read the ISAX description `path` of the ISAX called `name`."""
     with open(path) as f:
         doc = yaml.safe_load(f)
     if not isinstance(doc, list):
         raise GlueError(f"{path}: expected a YAML list at the top level")
-
-    name = os.path.basename(path)
-    if name.startswith("ISAX_"):
-        name = name[len("ISAX_"):]
-    name = os.path.splitext(name)[0]
 
     instructions: list[Instruction] = []
 
@@ -144,7 +143,7 @@ def parse_isax_yaml(path: str) -> IsaxDesc:
                 f"{path}: ISAX '{entry['always']}' is an `always` block. CV-X-IF "
                 "only ever hands over instructions; there is no interface through "
                 "which a free-running ISAX could observe or drive the core.")
-        elif "last stage" in entry or "module" in entry:
+        elif "last stage" in entry:
             pass
         else:
             raise GlueError(f"{path}: unrecognised entry {sorted(entry)}")
@@ -188,6 +187,7 @@ _UNSUPPORTED_IFACES = {
     # The datasheet interfaces RdX / WrX.
     "XRd": "CV-X-IF has no register-file access by index",
     "XWr": "CV-X-IF has no register-file access by index",
+    "RdFlush": "the glue drops a killed instruction without notifying the ISAX",
 }
 
 # Interface -> (direction, width) of its port on the ISAX module.
@@ -197,10 +197,12 @@ _IFACE_PORTS = {
     "RdRS2": ("input", 32),
     "RdIValid": ("input", 1),
     "RdStall": ("input", 1),
-    "RdFlush": ("input", 1),
     "WrStall": ("output", 1),
     "WrRD": ("output", 32),
 }
+
+# What CV-X-IF hands over at issue. The glue provides it in stage 0 only.
+_ISSUE_IFACES = ("RdInstr", "RdRS1", "RdRS2")
 
 
 @dataclass
@@ -248,6 +250,12 @@ def isax_ports(desc: IsaxDesc) -> list[IsaxPort]:
                     f"{where}: decoupled (spawn) interface. CVXIF.yaml never "
                     "decouples WrRD (it has no `latest`); was the ISAX scheduled "
                     "against another datasheet?")
+            if iface in _ISSUE_IFACES and stage != 0:
+                raise GlueError(
+                    f"{where}: CV-X-IF hands the instruction word and the operands "
+                    "over once, at issue, and the glue provides them in stage 0 "
+                    "only. CVXIF.yaml pins these reads there (`latest: 0`); was the "
+                    "ISAX scheduled against another datasheet?")
 
             direction, width = _IFACE_PORTS[iface]
             suffix = "i" if direction == "input" else "o"
@@ -319,15 +327,15 @@ def _or_terms(terms: list[str], zero: str = "1'b0") -> str:
 class GlueGenerator:
     def __init__(self, desc: IsaxDesc, cports: list[IsaxPort],
                  isax_module: str, yaml_src: str,
-                 no_input_buffer: bool = True, ooo_result: bool = True):
+                 input_buffer: bool = False, ooo_result: bool = True):
         self.desc = desc
         self.cports = cports
         self.isax_module = isax_module
         self.yaml_src = yaml_src
-        # Bypassing the input buffer feeds the core's operand bus combinationally into
-        # ISAX stage 0 -- measured arriving at ~92% of the period on CV32E40X -- so it
-        # trades 125 register bits for the interface's worst timing path.
-        self.no_input_buffer = no_input_buffer
+        # Without the input buffer the core's operand bus feeds the stage-0 registers
+        # combinationally -- measured arriving at ~92% of the period on CV32E40X -- so
+        # leaving it out trades 125 register bits for the interface's worst timing path.
+        self.input_buffer = input_buffer
 
         self.instrs = desc.instructions
         self.idx = {ins.name: i for i, ins in enumerate(self.instrs)}
@@ -395,16 +403,26 @@ class GlueGenerator:
         self.res_sel_stages = (set(self.wrrd_at) if self.ooo_result
                                else {self.lmax} | {s - 1 for s in self.data_stages})
 
-        self.max_stage_of: dict[str, int] = {}
-        for head in ("RdRS1", "RdRS2", "RdInstr"):
-            st = [cp.stage for cp in self.by_head.get(head, [])]
-            if st:
-                self.max_stage_of[head] = max(st)
+        # The issue payload some instruction reads: (interface, signal stem,
+        # its source on the issue interface).
+        self.issue_fields = [
+            (head, stem, src)
+            for head, stem, src in (("RdInstr", "instr", "iw"),
+                                    ("RdRS1", "rs1", "issue_rs1"),
+                                    ("RdRS2", "rs2", "issue_rs2"))
+            if head in self.by_head]
 
     # ---- validation ----------------------------------------------------
 
     def _check_unsupported(self) -> None:
+        wr_stage: dict[str, int] = {}
         for cp in self.cports:
+            if cp.head == "WrRD" and cp.kind == "":
+                if wr_stage.setdefault(cp.instr, cp.stage) != cp.stage:
+                    raise GlueError(
+                        f"instruction '{cp.instr}' writes rd in stages "
+                        f"{wr_stage[cp.instr]} and {cp.stage}. CV-X-IF returns one "
+                        "result per instruction.")
             if cp.head == "WrRD" and cp.kind == "validReq":
                 raise GlueError(
                     f"'{cp.name}': instruction '{cp.instr}' writes rd "
@@ -425,7 +443,6 @@ class GlueGenerator:
         # references inside a module, Genus' read_hdl (VLOGPT-20) does not.
         w.section("Cross-section wires (defined in their own sections below)")
         w("""
-          wire            ib_pop;
           wire [LMAX:0]   sp_hold;
           wire            out_stall;
         """)
@@ -437,7 +454,6 @@ class GlueGenerator:
         self._isax_output_wires(w)
         self._stalls(w)
         self._pipeline(w)
-        self._operand_staging(w)
         self._result(w)
         self._isax_instance(w)
         self._assertions(w)
@@ -459,7 +475,7 @@ class GlueGenerator:
         //
         // Instructions execute speculatively from the issue handshake; only the
         // result transaction waits for the commit. A killed entry is dropped in
-        // place: the ISAX has no state to roll back, so RdFlush is tied to 0.
+        // place: the ISAX has no state to roll back, so it is not told.
         // {"=" * 74}
 
         """)
@@ -467,7 +483,215 @@ class GlueGenerator:
     def _ports(self, w: SvWriter) -> None:
         # Width of the shadow pipeline's decode index. NINSTR==1 still needs one bit.
         idxw = max(1, (self.n - 1).bit_length())
+        self._module_head(w)
         w(f"""
+
+          localparam int unsigned LMAX   = {self.lmax};  // last shadow-pipeline stage
+          localparam int unsigned NINSTR = {self.n};
+          localparam int unsigned IDXW   = {idxw};  // $clog2(NINSTR), the decode carried per stage
+
+          wire isax_rst = ~rst_ni;  // the Longnail ISAX uses an active-high reset
+        """)
+
+    def _decode(self, w: SvWriter) -> None:
+        w.section("Instruction decode")
+        w("""
+          wire [31:0] iw = x_issue_req_instr_i;
+
+        """)
+        for ins in self.instrs:
+            care, value = mask_to_care_value(ins.mask)
+            w(f"  // {ins.mask}")
+            w(f"  wire dec_{ins.name} = (iw & {_sv_hex(care)}) == {_sv_hex(value)};")
+        w("")
+        dec_bits = ", ".join(f"dec_{ins.name}" for ins in reversed(self.instrs))
+        w(f"""
+          wire [NINSTR-1:0] dec = {{{dec_bits}}};
+          wire dec_any = |dec;
+
+          // Static per-instruction properties the issue response must report.
+          wire dec_wb      = {_or_terms([f"dec_{n}" for n in self.wb_instrs])};
+          wire dec_use_rs1 = {_or_terms([f"dec_{n}" for n in self.rs1_instrs])};
+          wire dec_use_rs2 = {_or_terms([f"dec_{n}" for n in self.rs2_instrs])};
+        """)
+
+    def _issue(self, w: SvWriter) -> None:
+        """Issue interface. Both variants end in the same `adm_*` wires: the
+        instruction offered to stage 0 this cycle, which the shadow pipeline
+        takes when stage 0 is not held."""
+        w.section("Issue interface and commit tracking")
+        w("""
+          assign x_issue_resp_accept_o    = dec_any;
+          assign x_issue_resp_writeback_o = dec_wb;
+
+          // Index form of `dec`, encoded once at issue. The shadow pipeline carries
+          // this instead of the one-hot; `dec` itself stays for the issue-time
+          // decisions that read several of its bits at once.
+          logic [IDXW-1:0] dec_idx;
+          always_comb begin
+            dec_idx = '0;
+            for (int unsigned i = 0; i < NINSTR; i++)
+              if (dec[i]) dec_idx = IDXW'(i);
+          end
+          assign x_issue_resp_dualwrite_o = 1'b0;   // X_RFW_WIDTH == XLEN
+          assign x_issue_resp_dualread_o  = 3'b000; // X_RFR_WIDTH == XLEN
+          assign x_issue_resp_loadstore_o = 1'b0;   // no memory interface
+          assign x_issue_resp_ecswrite_o  = 1'b0;
+          assign x_issue_resp_exc_o       = 1'b0;   // no ISAX-side exceptions
+          // Zero-extended when X_NUM_RS > 2: no ISAX reads a third operand.
+          assign x_issue_resp_regread_o   = {dec_use_rs2, dec_use_rs1};
+
+        """)
+        if "RdRS1" in self.by_head:
+            w("  wire [31:0] issue_rs1 = x_issue_req_rs_i[0*X_RFR_WIDTH +: 32];")
+        if "RdRS2" in self.by_head:
+            w("  wire [31:0] issue_rs2 = x_issue_req_rs_i[1*X_RFR_WIDTH +: 32];")
+        if not ({"RdRS1", "RdRS2"} & set(self.by_head)):
+            w("  wire _unused_rs = |x_issue_req_rs_i;  // no ISAX reads rs1/rs2")
+        w("""
+
+          // Operands are handed over exactly once, at issue: do not complete the
+          // handshake before the ones this instruction needs are valid.
+          wire rs_ok = (~dec_use_rs1 | x_issue_req_rs_valid_i[0])
+                     & (~dec_use_rs2 | x_issue_req_rs_valid_i[1]);
+
+          // Age comparison in the wrapping id space: the modular difference lands
+          // in the negative half exactly when commit.id is older. This assumes
+          // incrementally allocated ids and fewer than 2**(X_ID_WIDTH-1)
+          // instructions between an issue and its commit; the glue does not check
+          // either. The supported cores commit at most a pipeline depth after the
+          // issue (CV32E40PX and CVA6 in the issue cycle itself).
+          wire [X_ID_WIDTH-1:0] cmt_delta_new = x_commit_id_i - x_issue_req_id_i;
+          wire cmt_older_new = cmt_delta_new[X_ID_WIDTH-1];  // strictly older
+          // commit_kill=0 marks that instruction AND every older one non-speculative,
+          // so the instruction on the issue interface is committed by its own id
+          // or by any newer one.
+          wire new_commit_hit = x_commit_valid_i & ~x_commit_commit_kill_i
+                              & ~cmt_older_new;
+
+        """)
+        if self.input_buffer:
+            self._issue_buffered(w)
+        else:
+            self._issue_direct(w)
+
+    def _issue_direct(self, w: SvWriter) -> None:
+        """No register between the issue interface and stage 0: the instruction
+        enters stage 0 in its issue cycle. `issue_ready` is withheld while
+        stage 0 cannot take it, which blocks the core's ID stage -- and any
+        instruction behind the ISAX one -- for as long as stage 0 is held."""
+        w("""
+          // Instructions we do not implement are rejected in the same cycle so the
+          // core never stalls on us.
+          assign x_issue_ready_o = ~dec_any | (~sp_hold[0] & rs_ok);
+
+          // Offered to stage 0 straight from the issue interface. A commit in the
+          // issue cycle marks the entry non-speculative right away; a later one
+          // (and a kill) is matched in the shadow pipeline.
+          wire                  adm_valid  = x_issue_valid_i & dec_any & rs_ok;
+          wire                  adm_commit = new_commit_hit;
+          wire [X_ID_WIDTH-1:0] adm_id     = x_issue_req_id_i;
+          wire [4:0]            adm_rd     = iw[11:7];
+          wire                  adm_we     = dec_wb;
+          wire [IDXW-1:0]       adm_idx    = dec_idx;
+        """)
+        for _, stem, src in self.issue_fields:
+            w(f"  wire [31:0]           adm_{stem:<6} = {src};")
+
+    def _issue_buffered(self, w: SvWriter) -> None:
+        """One-entry input buffer between the issue interface and stage 0. It
+        decouples the core's ID stage from the ISAX pipeline: the handshake
+        completes while stage 0 is held, at the cost of a cycle of latency."""
+        w("""
+          logic                  ib_valid_q;   // input buffer occupied
+          logic                  ib_commit_q;  // ... and committed
+          logic [X_ID_WIDTH-1:0] ib_id_q;
+          logic [4:0]            ib_rd_q;
+          logic                  ib_we_q;
+          logic [IDXW-1:0]       ib_idx_q;
+        """)
+        for _, stem, _ in self.issue_fields:
+            w(f"  logic [31:0]           ib_{stem}_q;")
+        w("""
+
+          wire [X_ID_WIDTH-1:0] cmt_delta_ib = x_commit_id_i - ib_id_q;
+          wire cmt_older_ib = cmt_delta_ib[X_ID_WIDTH-1];
+          wire cmt_same_ib  = ~(|cmt_delta_ib);
+
+          // A kill is honoured only for the buffered instruction's OWN id.
+          //
+          // The spec also says a commit_kill kills every *newer* instruction, but
+          // acting on that is unsafe against CV32E40X: it raises commit_kill for
+          // every instruction the coprocessor rejects (`kill_rejected`) -- including
+          // legal CSR accesses, which it offers on the issue interface and then
+          // executes normally *without* flushing the pipeline. Killing newer
+          // entries on such a commit would drop an ISAX instruction the core still
+          // expects a result for, and the core would wait at WB forever.
+          //
+          // Safe, because the core marks every issue transaction individually: when
+          // it really does flush, the buffered instruction receives its own
+          // commit_kill (observed: a rejected illegal instruction traps, and both
+          // its id and the speculatively accepted id behind it are killed by id).
+          wire ib_kill = x_commit_valid_i &  x_commit_commit_kill_i
+                       & ib_valid_q & ~ib_commit_q & cmt_same_ib;
+          // The buffer is committed by its own id or by any newer one.
+          wire ib_commit_hit = x_commit_valid_i & ~x_commit_commit_kill_i
+                             & ib_valid_q & ~cmt_older_ib;
+
+          // Offered to stage 0 from the buffer, without waiting for the commit:
+          // it is tracked per entry and gates only the result transaction. An
+          // entry killed in this cycle must not be admitted: no commit would
+          // follow.
+          wire                  adm_valid  = ib_valid_q & ~ib_kill;
+          wire                  adm_commit = ib_commit_q | ib_commit_hit;
+          wire [X_ID_WIDTH-1:0] adm_id     = ib_id_q;
+          wire [4:0]            adm_rd     = ib_rd_q;
+          wire                  adm_we     = ib_we_q;
+          wire [IDXW-1:0]       adm_idx    = ib_idx_q;
+        """)
+        for _, stem, _ in self.issue_fields:
+            w(f"  wire [31:0]           adm_{stem:<6} = ib_{stem}_q;")
+        w("""
+
+          wire ib_pop   = adm_valid & ~sp_hold[0];
+          wire ib_free  = ~ib_valid_q | ib_pop;
+          // Instructions we do not implement are rejected in the same cycle so the
+          // core never stalls on us.
+          assign x_issue_ready_o = ~dec_any | (ib_free & rs_ok);
+          wire issue_hs = x_issue_valid_i & dec_any & ib_free & rs_ok;
+
+          always_ff @(posedge clk_i or negedge rst_ni) begin
+            if (!rst_ni) begin
+              ib_valid_q  <= 1'b0;
+              ib_commit_q <= 1'b0;
+            end else if (ib_kill) begin
+              ib_valid_q  <= 1'b0;
+              ib_commit_q <= 1'b0;
+            end else if (issue_hs) begin
+              ib_valid_q  <= 1'b1;
+              ib_commit_q <= new_commit_hit;
+              ib_id_q     <= x_issue_req_id_i;
+              ib_rd_q     <= iw[11:7];
+              ib_we_q     <= dec_wb;
+              ib_idx_q    <= dec_idx;
+        """)
+        for _, stem, src in self.issue_fields:
+            w(f"      ib_{stem}_q  <= {src};")
+        w("""
+            end else if (ib_pop) begin
+              ib_valid_q  <= 1'b0;
+              ib_commit_q <= 1'b0;
+            end else if (ib_commit_hit) begin
+              ib_commit_q <= 1'b1;
+            end
+          end
+        """)
+
+    @staticmethod
+    def _module_head(w: SvWriter) -> None:
+        """Module declaration and port list: the flat CV-X-IF interface the
+        per-core wrappers bind to."""
+        w("""
         module cvxif_glue #(
           parameter int unsigned X_ID_WIDTH  = 4,
           parameter int unsigned X_NUM_RS    = 2,
@@ -520,217 +744,54 @@ class GlueGenerator:
           output logic                                 x_result_err_o,
           output logic                                 x_result_dbg_o
         );
-
-          localparam int unsigned LMAX   = {self.lmax};  // last shadow-pipeline stage
-          localparam int unsigned NINSTR = {self.n};
-          localparam int unsigned IDXW   = {idxw};  // $clog2(NINSTR), the decode carried per stage
-
-          wire isax_rst = ~rst_ni;  // the Longnail ISAX uses an active-high reset
         """)
 
-    def _decode(self, w: SvWriter) -> None:
-        w.section("Instruction decode")
-        w("""
-          wire [31:0] iw = x_issue_req_instr_i;
-
-        """)
-        for ins in self.instrs:
-            care, value = mask_to_care_value(ins.mask)
-            w(f"  // {ins.mask}")
-            w(f"  wire dec_{ins.name} = (iw & {_sv_hex(care)}) == {_sv_hex(value)};")
-        w("")
-        dec_bits = ", ".join(f"dec_{ins.name}" for ins in reversed(self.instrs))
+    @staticmethod
+    def empty() -> str:
+        """A `cvxif_glue` without an ISAX behind it: every instruction offered
+        is rejected in the same cycle, and no result is ever produced."""
+        w = SvWriter()
         w(f"""
-          wire [NINSTR-1:0] dec = {{{dec_bits}}};
-          wire dec_any = |dec;
-
-          // Static per-instruction properties the issue response must report.
-          wire dec_wb      = {_or_terms([f"dec_{n}" for n in self.wb_instrs])};
-          wire dec_use_rs1 = {_or_terms([f"dec_{n}" for n in self.rs1_instrs])};
-          wire dec_use_rs2 = {_or_terms([f"dec_{n}" for n in self.rs2_instrs])};
-        """)
-
-    def _emit_bypass(self, w: SvWriter) -> None:
-        """Input-buffer bypass (the default; `--input-buffer` keeps the buffer).
-
-        Keeps every `ib_*` NAME so the rest of the generator is unchanged, but drives them
-        combinationally from the issue interface instead of from registers: the instruction
-        enters stage 0 in its issue cycle rather than one cycle later. `issue_ready` is then
-        withheld exactly while stage 0 cannot take it -- which blocks the core's ID stage,
-        and with it any instruction behind the ISAX one, for as long as stage 0 is held.
-        """
-        w("""
-          // No staging register between issue and stage 0.
-          // NOTE: Genus enforces declare-before-use for wires (VLOGPT-20); lint does
-          // not, so everything here is emitted in dependency order on purpose.
-          wire rs_ok = (~dec_use_rs1 | x_issue_req_rs_valid_i[0])
-                     & (~dec_use_rs2 | x_issue_req_rs_valid_i[1]);
-          wire [X_ID_WIDTH-1:0] cmt_delta_new = x_commit_id_i - x_issue_req_id_i;
-          wire cmt_older_new  = cmt_delta_new[X_ID_WIDTH-1];
-          wire new_commit_hit = x_commit_valid_i & ~x_commit_commit_kill_i
-                              & ~cmt_older_new;
-
-          wire                  ib_valid_q  = x_issue_valid_i & dec_any & rs_ok;
-          wire [X_ID_WIDTH-1:0] ib_id_q     = x_issue_req_id_i;
-          wire [4:0]            ib_rd_q     = iw[11:7];
-          wire                  ib_we_q     = dec_wb;
-          wire [IDXW-1:0]       ib_idx_q    = dec_idx;
-        """)
-        for head, sig, src in (("RdInstr", "ib_instr_q", "iw"),
-                               ("RdRS1", "ib_rs1_q", "issue_rs1"),
-                               ("RdRS2", "ib_rs2_q", "issue_rs2")):
-            if head in self.max_stage_of:
-                w(f"  wire [31:0]           {sig}  = {src};")
-        w("""
-
-          // A commit arriving in the issue cycle marks the entry non-speculative
-          // right away; otherwise the shadow pipeline's own tracking takes over.
-          wire ib_commit_q    = new_commit_hit;
-          wire ib_commit_hit  = 1'b0;   // nothing buffered to commit later
-          wire ib_kill        = 1'b0;   // nothing buffered to kill; kills are
-                                        // matched in the shadow pipeline
-
-          // Ready exactly when stage 0 can take it this cycle.
-          assign x_issue_ready_o = ~dec_any | (~sp_hold[0] & rs_ok);
-
-          // Admission: straight through in the issue cycle. `ib_pop` keeps its name
-          // (the pipeline reads it) but no longer pops anything -- it just marks the
-          // cycle in which the instruction is taken.
-          wire ib_go  = ib_valid_q & ~ib_kill;
-          assign ib_pop = ib_go & ~sp_hold[0];
+        // {"=" * 74}
+        // CV-X-IF glue logic without an ISAX: accepts no instruction.
+        //
+        // Generated by tools/cvxif_glue_gen.py -- DO NOT EDIT.
+        // {"=" * 74}
 
         """)
-
-    def _issue(self, w: SvWriter) -> None:
-        w.section("Issue interface and commit tracking")
+        GlueGenerator._module_head(w)
         w("""
-          assign x_issue_resp_accept_o    = dec_any;
-          assign x_issue_resp_writeback_o = dec_wb;
 
-          // Index form of `dec`, encoded once at issue. The shadow pipeline carries
-          // this instead of the one-hot; `dec` itself stays for the issue-time
-          // decisions that read several of its bits at once.
-          logic [IDXW-1:0] dec_idx;
-          always_comb begin
-            dec_idx = '0;
-            for (int unsigned i = 0; i < NINSTR; i++)
-              if (dec[i]) dec_idx = IDXW'(i);
-          end
-          assign x_issue_resp_dualwrite_o = 1'b0;   // X_RFW_WIDTH == XLEN
-          assign x_issue_resp_dualread_o  = 3'b000; // X_RFR_WIDTH == XLEN
-          assign x_issue_resp_loadstore_o = 1'b0;   // no memory interface
+          assign x_issue_ready_o          = 1'b1;
+          assign x_issue_resp_accept_o    = 1'b0;
+          assign x_issue_resp_writeback_o = 1'b0;
+          assign x_issue_resp_dualwrite_o = 1'b0;
+          assign x_issue_resp_dualread_o  = 3'b000;
+          assign x_issue_resp_loadstore_o = 1'b0;
           assign x_issue_resp_ecswrite_o  = 1'b0;
-          assign x_issue_resp_exc_o       = 1'b0;   // no ISAX-side exceptions
-          // Zero-extended when X_NUM_RS > 2: no ISAX reads a third operand.
-          assign x_issue_resp_regread_o   = {dec_use_rs2, dec_use_rs1};
+          assign x_issue_resp_exc_o       = 1'b0;
+          assign x_issue_resp_regread_o   = '0;
 
+          assign x_result_valid_o   = 1'b0;
+          assign x_result_id_o      = '0;
+          assign x_result_data_o    = '0;
+          assign x_result_rd_o      = 5'b0;
+          assign x_result_we_o      = '0;
+          assign x_result_ecsdata_o = 6'b0;
+          assign x_result_ecswe_o   = 3'b0;
+          assign x_result_exc_o     = 1'b0;
+          assign x_result_exccode_o = 6'b0;
+          assign x_result_err_o     = 1'b0;
+          assign x_result_dbg_o     = 1'b0;
+
+          wire _unused = &{1'b0, clk_i, rst_ni, x_issue_valid_i, x_issue_req_instr_i,
+                           x_issue_req_mode_i, x_issue_req_id_i, x_issue_req_rs_i,
+                           x_issue_req_rs_valid_i, x_commit_valid_i, x_commit_id_i,
+                           x_commit_commit_kill_i, x_result_ready_i};
+
+        endmodule
         """)
-        if "RdRS1" in self.max_stage_of:
-            w("  wire [31:0] issue_rs1 = x_issue_req_rs_i[0*X_RFR_WIDTH +: 32];")
-        if "RdRS2" in self.max_stage_of:
-            w("  wire [31:0] issue_rs2 = x_issue_req_rs_i[1*X_RFR_WIDTH +: 32];")
-        if not ({"RdRS1", "RdRS2"} & set(self.max_stage_of)):
-            w("  wire _unused_rs = |x_issue_req_rs_i;  // no ISAX reads rs1/rs2")
-        w("")
-        if self.no_input_buffer:
-            self._emit_bypass(w)
-            return
-        w("""
-          logic                  ib_valid_q;   // input buffer occupied
-          logic                  ib_commit_q;  // ... and committed
-          logic [X_ID_WIDTH-1:0] ib_id_q;
-          logic [4:0]            ib_rd_q;
-          logic                  ib_we_q;
-          logic [IDXW-1:0]       ib_idx_q;
-        """)
-        for head, sig in (("RdInstr", "ib_instr_q"), ("RdRS1", "ib_rs1_q"),
-                          ("RdRS2", "ib_rs2_q")):
-            if head in self.max_stage_of:
-                w(f"  logic [31:0]           {sig};")
-        w("""
-
-          // Operands are handed over exactly once, at issue: do not complete the
-          // handshake before the ones this instruction needs are valid.
-          wire rs_ok = (~dec_use_rs1 | x_issue_req_rs_valid_i[0])
-                     & (~dec_use_rs2 | x_issue_req_rs_valid_i[1]);
-
-          wire ib_free  = ~ib_valid_q | ib_pop;
-          // Instructions we do not implement are rejected in the same cycle so the
-          // core never stalls on us.
-          assign x_issue_ready_o = ~dec_any | (ib_free & rs_ok);
-          wire issue_hs = x_issue_valid_i & dec_any & ib_free & rs_ok;
-
-          // Age comparison in the wrapping id space: the modular difference lands
-          // in the negative half exactly when commit.id is older. This assumes
-          // incrementally allocated ids and fewer than 2**(X_ID_WIDTH-1)
-          // instructions between an issue and its commit; the glue does not check
-          // either. The supported cores commit at most a pipeline depth after the
-          // issue (CV32E40PX and CVA6 in the issue cycle itself).
-          wire [X_ID_WIDTH-1:0] cmt_delta_ib  = x_commit_id_i - ib_id_q;
-          wire [X_ID_WIDTH-1:0] cmt_delta_new = x_commit_id_i - x_issue_req_id_i;
-          wire cmt_older_ib = cmt_delta_ib[X_ID_WIDTH-1];  // strictly older
-          wire cmt_same_ib  = ~(|cmt_delta_ib);
-          wire cmt_older_new = cmt_delta_new[X_ID_WIDTH-1];
-
-          // A kill is honoured only for the buffered instruction's OWN id.
-          //
-          // The spec also says a commit_kill kills every *newer* instruction, but
-          // acting on that is unsafe against CV32E40X: it raises commit_kill for
-          // every instruction the coprocessor rejects (`kill_rejected`) -- including
-          // legal CSR accesses, which it offers on the issue interface and then
-          // executes normally *without* flushing the pipeline. Killing newer
-          // entries on such a commit would drop an ISAX instruction the core still
-          // expects a result for, and the core would wait at WB forever.
-          //
-          // Safe, because the core marks every issue transaction individually: when
-          // it really does flush, the buffered instruction receives its own
-          // commit_kill (observed: a rejected illegal instruction traps, and both
-          // its id and the speculatively accepted id behind it are killed by id).
-          wire ib_kill = x_commit_valid_i &  x_commit_commit_kill_i
-                       & ib_valid_q & ~ib_commit_q & cmt_same_ib;
-          // commit_kill=0 marks that instruction AND every older one non-speculative,
-          // so the buffer is committed by its own id or by any newer one.
-          wire ib_commit_hit = x_commit_valid_i & ~x_commit_commit_kill_i
-                             & ib_valid_q & ~cmt_older_ib;
-          // Same, for an instruction being latched in this very cycle.
-          wire new_commit_hit = x_commit_valid_i & ~x_commit_commit_kill_i
-                              & ~cmt_older_new;
-
-          always_ff @(posedge clk_i or negedge rst_ni) begin
-            if (!rst_ni) begin
-              ib_valid_q  <= 1'b0;
-              ib_commit_q <= 1'b0;
-            end else if (ib_kill) begin
-              ib_valid_q  <= 1'b0;
-              ib_commit_q <= 1'b0;
-            end else if (issue_hs) begin
-              ib_valid_q  <= 1'b1;
-              ib_commit_q <= new_commit_hit;
-              ib_id_q     <= x_issue_req_id_i;
-              ib_rd_q     <= iw[11:7];
-              ib_we_q     <= dec_wb;
-              ib_idx_q    <= dec_idx;
-        """)
-        for head, sig, src in (("RdInstr", "ib_instr_q", "iw"),
-                               ("RdRS1", "ib_rs1_q", "issue_rs1"),
-                               ("RdRS2", "ib_rs2_q", "issue_rs2")):
-            if head in self.max_stage_of:
-                w(f"      {sig}  <= {src};")
-        w("""
-            end else if (ib_pop) begin
-              ib_valid_q  <= 1'b0;
-              ib_commit_q <= 1'b0;
-            end else if (ib_commit_hit) begin
-              ib_commit_q <= 1'b1;
-            end
-          end
-
-          // Enter the ISAX pipeline without waiting for the commit; the commit
-          // is tracked per entry and gates only the result transaction. An entry
-          // killed in this cycle must not be admitted: no commit would follow.
-          wire ib_go  = ib_valid_q & ~ib_kill;
-          assign ib_pop = ib_go & ~sp_hold[0];
-        """)
+        return w.text()
 
     def _ooo_arb_decl(self, w: SvWriter) -> None:
         """Declare the arbitration wires ahead of the stall chain that consumes them.
@@ -870,10 +931,9 @@ class GlueGenerator:
             # interface after its WrRD (checked in __init__).
             retire = (f" & ~res_gnt_{s - 1}"
                       if self.ooo_result and (s - 1) in self.wrrd_at else "")
-            src_valid = ("ib_go" if s == 0
+            src_valid = ("adm_valid" if s == 0
                          else f"sp_live_{s - 1} & ~sp_hold[{s - 1}]{retire}")
-            src_cmt = ("(ib_commit_q | ib_commit_hit)" if s == 0
-                       else f"sp_cmt_eff_{s - 1}")
+            src_cmt = "adm_commit" if s == 0 else f"sp_cmt_eff_{s - 1}"
             w(f"""
                   if (!sp_hold[{s}]) begin
                     sp_valid_q[{s}] <= {src_valid};
@@ -881,10 +941,10 @@ class GlueGenerator:
             """)
             if s == 0:
                 w("""
-                        sp_id_q[0]      <= ib_id_q;
-                        sp_rd_q[0]      <= ib_rd_q;
-                        sp_we_q[0]      <= ib_we_q;
-                        sp_idx_q[0]     <= ib_idx_q;
+                        sp_id_q[0]      <= adm_id;
+                        sp_rd_q[0]      <= adm_rd;
+                        sp_we_q[0]      <= adm_we;
+                        sp_idx_q[0]     <= adm_idx;
                 """)
             else:
                 w(f"""
@@ -912,32 +972,23 @@ class GlueGenerator:
         for cp in sorted(self.by_head.get("RdIValid", []), key=lambda c: c.name):
             w(f"  wire {cp.name}_w = sp_valid_q[{cp.stage}] "
               f"& (sp_idx_q[{cp.stage}] == IDXW'({self.idx[cp.instr]}));")
-
-    def _operand_staging(self, w: SvWriter) -> None:
-        heads = [h for h in ("RdRS1", "RdRS2", "RdInstr") if h in self.max_stage_of]
-        if not heads:
+        if not self.issue_fields:
             return
-        w.section("Operand / instruction-word staging")
         w("""
-          // CV-X-IF hands the operands over once, at issue. CVXIF.yaml pins their
-          // reads to stage 0 (`latest: 0`); a later read needs a shadow register
-          // per stage.
-        """)
-        src ={"RdRS1": "ib_rs1_q", "RdRS2": "ib_rs2_q", "RdInstr": "ib_instr_q"}
-        sig = {"RdRS1": "stg_rs1", "RdRS2": "stg_rs2", "RdInstr": "stg_instr"}
-        for head in heads:
-            top = self.max_stage_of[head]
-            w(f"""
 
-              logic [31:0] {sig[head]}_q [0:{top}];
-              always_ff @(posedge clk_i) begin
-            """)
-            for s in range(top + 1):
-                rhs = src[head] if s == 0 else f"{sig[head]}_q[{s - 1}]"
-                w(f"    if (!sp_hold[{s}]) {sig[head]}_q[{s}] <= {rhs};")
-            w("  end")
-            for cp in sorted(self.by_head.get(head, []), key=lambda c: c.name):
-                w(f"  wire [31:0] {cp.name}_w = {sig[head]}_q[{cp.stage}];")
+          // The issue payload of the stage-0 entry: CV-X-IF hands it over once,
+          // and the ISAX reads it in stage 0 only.
+        """)
+        for _, stem, _ in self.issue_fields:
+            w(f"  logic [31:0] sp_{stem}_q;")
+        w("  always_ff @(posedge clk_i) begin")
+        w("    if (!sp_hold[0]) begin")
+        for _, stem, _ in self.issue_fields:
+            w(f"      sp_{stem}_q <= adm_{stem};")
+        w("""
+            end
+          end
+        """)
 
     def _result_ooo(self, w: SvWriter) -> None:
         """Out-of-order result emission: each WrRD stage bids for the single result port.
@@ -1080,8 +1131,6 @@ class GlueGenerator:
     def _isax_instance(self, w: SvWriter) -> None:
         w.section("ISAX instance")
         w(f"""
-          // RdFlush is constant 0: a killed entry is dropped from the shadow
-          // pipeline, and the ISAX has no state to undo.
           {self.isax_module} u_isax (
             .clk_i (clk_i),
             .rst_i (isax_rst){"," if self.cports else ""}
@@ -1096,8 +1145,9 @@ class GlueGenerator:
             return cp.name + "_w"
         if cp.head == "RdStall":
             return f"sp_rdstall[{cp.stage}]"
-        if cp.head == "RdFlush":
-            return f"{cp.width}'b0"
+        for head, stem, _ in self.issue_fields:
+            if cp.head == head:
+                return f"sp_{stem}_q"
         return cp.name + "_w"
 
     def _assertions(self, w: SvWriter) -> None:
@@ -1129,26 +1179,39 @@ class GlueGenerator:
 # --------------------------------------------------------------------------
 
 
-def generate(yaml_path: str, out_dir: str | None = None,
-             no_input_buffer: bool = True,
-             ooo_result: bool = True) -> str:
-    desc = parse_isax_yaml(yaml_path)
-    gen = GlueGenerator(desc, isax_ports(desc), f"ISAX_{desc.name}", yaml_path,
-                        no_input_buffer=no_input_buffer, ooo_result=ooo_result)
+def generate(out_dir: str, yaml_path: str | None = None, isax_name: str | None = None,
+             input_buffer: bool = False, ooo_result: bool = True) -> str:
+    """Write `cvxif_glue.sv` into `out_dir` and return its path.
 
-    out_dir = out_dir or (os.path.dirname(yaml_path) or ".")
+    `yaml_path` describes the ISAX `isax_name`, whose module is
+    `ISAX_<isax_name>`. Without them the glue accepts no instruction.
+    """
+    if (yaml_path is None) != (isax_name is None):
+        raise ValueError("an ISAX needs both its YAML and its name")
+    if yaml_path is None:
+        text = GlueGenerator.empty()
+    else:
+        desc = parse_isax_yaml(yaml_path, isax_name)
+        text = GlueGenerator(desc, isax_ports(desc), f"ISAX_{isax_name}", yaml_path,
+                             input_buffer=input_buffer, ooo_result=ooo_result).generate()
+
     os.makedirs(out_dir, exist_ok=True)
     glue_path = os.path.join(out_dir, "cvxif_glue.sv")
     with open(glue_path, "w") as f:
-        f.write(gen.generate())
+        f.write(text)
     return glue_path
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Generate CV-X-IF glue logic for a Longnail-generated ISAX.")
-    ap.add_argument("isax_yaml", help="ISAX_<name>.yaml emitted by -generate-isax-ports")
-    ap.add_argument("-o", "--out-dir", help="output directory (default: YAML's dir)")
+    ap.add_argument("isax_yaml", nargs="?",
+                    help="the ISAX description emitted by -generate-isax-ports")
+    ap.add_argument("--isax-name",
+                    help="name of the ISAX; its module is ISAX_<name>")
+    ap.add_argument("--no-isax", action="store_true",
+                    help="generate glue that accepts no instruction")
+    ap.add_argument("-o", "--out-dir", required=True, help="output directory")
     ap.add_argument("--in-order-result", dest="ooo_result", action="store_false",
                     help="emit results in program order: every result rides 32-bit "
                          "staging registers to the last stage. Required by hosts that "
@@ -1157,15 +1220,18 @@ def main(argv: list[str] | None = None) -> int:
                          "hands each result over at the stage that produces it, which "
                          "can reorder results of instructions writing rd at different "
                          "stages.")
-    ap.add_argument("--input-buffer", dest="no_input_buffer", action="store_false",
-                    help="keep the issue->stage-0 staging register. Bypassing it is the "
-                         "default; keep it if the combinational path from the core's "
-                         "operand bus into ISAX stage 0 costs too much timing.")
+    ap.add_argument("--input-buffer", action="store_true",
+                    help="put a one-entry buffer between the issue handshake and "
+                         "stage 0. Use it if the combinational path from the core's "
+                         "operand bus into stage 0 costs too much timing.")
     args = ap.parse_args(argv)
+    if args.no_isax == (args.isax_yaml is not None) or \
+            args.no_isax == (args.isax_name is not None):
+        ap.error("give either an ISAX YAML with --isax-name, or --no-isax")
 
     try:
-        path = generate(args.isax_yaml, args.out_dir,
-                        no_input_buffer=args.no_input_buffer,
+        path = generate(args.out_dir, args.isax_yaml, args.isax_name,
+                        input_buffer=args.input_buffer,
                         ooo_result=args.ooo_result)
     except GlueError as e:
         print(f"cvxif_glue_gen: error: {e}", file=sys.stderr)

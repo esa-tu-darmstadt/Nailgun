@@ -1,6 +1,6 @@
 import os
-import re
 
+from cores.utils.helpers import read_flist
 from cvxif import CVXIFCoreSupport
 from scaiev import CoreExtensions
 
@@ -112,30 +112,7 @@ EXTRA_ARGS+=-Wno-BLKANDNBLK -Wno-fatal
         env = {"CVA6_REPO_DIR": core_dir,
                "HPDCACHE_DIR": os.path.join(core_dir, "core", "cache_subsystem", "hpdcache"),
                "TARGET_CFG": TARGET_CFG}
-        srcs, incs, defines = [], [], []
-
-        def expand(s):
-            return re.sub(r"\$\{(\w+)\}", lambda m: env.get(m.group(1), m.group(0)), s)
-
-        def read(path):
-            with open(path) as f:
-                lines = f.read().splitlines()
-            for raw in lines:
-                l = expand(raw.strip())
-                if not l or l.startswith("//") or l.startswith("#"):
-                    continue
-                if l.startswith("+incdir+"):
-                    incs.append(l[len("+incdir+"):].rstrip("/"))
-                elif l.startswith("+define+"):
-                    defines.extend(d for d in l[len("+define+"):].split("+") if d)
-                elif l.startswith("-F ") or l.startswith("-f "):
-                    read(l[3:].strip())
-                elif l.startswith("+") or l.startswith("-"):
-                    continue                      # other simulator options: ignore
-                elif l not in srcs:
-                    srcs.append(l)
-
-        read(os.path.join(core_dir, "core", "Flist.cva6"))
+        srcs, incs, defines = read_flist(os.path.join(core_dir, "core", "Flist.cva6"), env)
 
         # The core manifest is core-only; the AXI struct types the top uses
         # live in the APU testbench package.

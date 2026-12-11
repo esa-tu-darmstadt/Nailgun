@@ -1,5 +1,7 @@
 import os
 
+from cores.utils.helpers import (CV32E40_SIM_MAKEFILE_ARGS, CV32E40X_TB_ENV_VARS,
+                                 CV32E40X_TB_WRAPPER_FILES, read_flist)
 from cvxif import CVXIFCoreSupport
 from scaiev import CoreExtensions
 
@@ -78,36 +80,13 @@ class CV32E40XUpstreamSupport(CVXIFCoreSupport):
         return "top"
 
     def get_tb_wrapper_files(self) -> list[str]:
-        # SCAIE-V's own wrapper (and its OBI->AXI4 adapter), as cores/CV32E40_.py.
-        return ["cv32e40x_tb_wrapper.v", "obi_axi_adapter.sv"]
+        return list(CV32E40X_TB_WRAPPER_FILES)
 
     def get_tb_env_vars(self, kconf_syms) -> list[str]:
-        # The memory map of the SCAIE-V CV32E40X (cores/CV32E40_.py), which
-        # sim/linker_scripts/CV32E40X_link.ld is written for.
-        return [
-            "NUM_BUSSI=2",
-            "BUSSI0_TYPE=AXI4",
-            "BUSSI0_SIGNAME=m_axi_instr",
-            "BUSSI1_TYPE=AXI4",
-            "BUSSI1_SIGNAME=m_axi_data",
-            "IMEM_BUSIDX=0",
-            "IMEM_BASE=80000000",
-            # mtvec_addr_i as SCAIE-V's wrapper drives it.
-            "EXCEPTION_BASE=00000020",
-            "DMEM_BUSIDX=1",
-            "DMEM_BASE=80100000",
-            "DMEM_SIZE=00100000",
-            "CTRL_BUSIDX=1",
-            "CTRL_BASE=80200000",
-        ]
+        return list(CV32E40X_TB_ENV_VARS)
 
     def get_sim_makefile_args(self) -> dict[str, str]:
-        return {
-            "verilator": """
-# Verilator throws lots of warnings on the core. Ignoring some of them.
-EXTRA_ARGS+=-Wno-WIDTHEXPAND -Wno-LITENDIAN -Wno-WIDTHTRUNC -Wno-BLKANDNBLK
-"""
-        }
+        return dict(CV32E40_SIM_MAKEFILE_ARGS)
 
     def filter_synthesis_core_srcs(self, core_srcs, core_dir) -> list[str]:
         # The upstream manifest lists simulation-only RVFI files
@@ -121,18 +100,8 @@ EXTRA_ARGS+=-Wno-WIDTHEXPAND -Wno-LITENDIAN -Wno-WIDTHTRUNC -Wno-BLKANDNBLK
         return kept
 
     def get_cvxif_core_filelist(self, core_dir):
-        srcs, incs = [], []
-        with open(os.path.join(core_dir, "cv32e40x_manifest.flist")) as manifest:
-            for line in manifest:
-                line = line.strip().replace("${DESIGN_RTL_DIR}", "rtl")
-                if not line or line.startswith("//"):
-                    continue
-                if line.startswith("+incdir+"):
-                    incs.append(line[len("+incdir+"):])
-                elif line.startswith("+"):
-                    continue
-                else:
-                    srcs.append(line)
+        srcs, incs, _ = read_flist(os.path.join(core_dir, "cv32e40x_manifest.flist"),
+                                   {"DESIGN_RTL_DIR": "rtl"})
         return srcs, incs, ["COREV_ASSERT_OFF"]
 
 

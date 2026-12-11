@@ -87,6 +87,26 @@ def extract_isax_name(mlir_path):
         error.exit_error("Could not extract the module's ISAX name", error.INTERNAL_ERROR)
     return isax_name
 
+def cvxif_isax_name(kconf_syms, isax_name):
+    """Name of the ISAX whose module `ISAX_<name>` the CV-X-IF integration
+    attaches, or None for the NO_ISAX entry point. `isax_name` is the name
+    taken from the ISAX's MLIR, if the entry point has one."""
+    if kconf_syms["NO_ISAX_ENTRY_POINT"].str_value == "y":
+        return None
+    if kconf_syms["SV_ENTRY_POINT"].str_value == "y":
+        # No MLIR to take the name from: the SV file is the module's, under
+        # the name Longnail writes it.
+        sv_file = os.path.basename(kconf_syms["SV_ENTRY_POINT_PATH"].str_value)
+        match = re.fullmatch(r"ISAX_(\w+)\.sv", sv_file)
+        if not match:
+            error.exit_error(f"CV-X-IF integration needs the SV entry point's file to be named "
+                             f"after its module, ISAX_<name>.sv; got '{sv_file}'", error.USER_ERROR)
+        return match.group(1)
+    if isax_name is None:
+        error.exit_error("Could not determine the ISAX name for the CV-X-IF integration",
+                         error.INTERNAL_ERROR)
+    return isax_name
+
 if __name__ == "__main__":
     # Read in Kconfig & .config file
     kconf = kconfiglib.Kconfig("Kconfig")
@@ -170,7 +190,8 @@ if __name__ == "__main__":
         # pipeline; CV-X-IF cores get glue on the eXtension interface instead.
         if not only_add_cc_support:
             if core_support.uses_cvxif():
-                cvxif.run_cvxif(scaiev_core_name, isax_yaml, out_dir, kconf.syms)
+                cvxif.run_cvxif(scaiev_core_name, isax_yaml,
+                                cvxif_isax_name(kconf.syms, isax_name), out_dir, kconf.syms)
             else:
                 scaiev.build_scaiev(kconf.syms)
                 scaiev.run_scaiev(scaiev_core_name, isax_yaml, out_dir, kconf.syms)

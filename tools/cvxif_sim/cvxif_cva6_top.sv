@@ -178,12 +178,9 @@ module cva6_ariane_wrapper
   );
 
   // ---- the generated CV-X-IF coprocessor ----------------------------------
-  // CVXIF_COPROC names its module (cvxif.run_cvxif puts the define into
-  // filelist.f). Without it -- the NO_ISAX entry point -- nothing sits on the
-  // interface: it is tied off to "answer immediately, accept nothing", so every
-  // custom encoding traps as illegal. A CPU-only baseline.
-  `ifdef CVXIF_COPROC
-  `CVXIF_COPROC #(
+  // Without an ISAX (the NO_ISAX entry point) its glue accepts no instruction,
+  // so every custom encoding traps as illegal: a CPU-only baseline.
+  cvxif_coproc_cva6 #(
       .X_ID_WIDTH  (CVA6Cfg.X_ID_WIDTH),
       .X_NUM_RS    (CVA6Cfg.X_NUM_RS),
       .X_RFR_WIDTH (CVA6Cfg.X_RFR_WIDTH),
@@ -196,13 +193,5 @@ module cva6_ariane_wrapper
       .cvxif_req_i (cvxif_req),
       .cvxif_resp_o(cvxif_resp)
   );
-  `else
-  always_comb begin
-    cvxif_resp                  = '0;
-    cvxif_resp.compressed_ready = 1'b1;
-    cvxif_resp.issue_ready      = 1'b1;
-    cvxif_resp.register_ready   = 1'b1;
-  end
-  `endif
 
 endmodule

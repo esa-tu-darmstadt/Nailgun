@@ -40,11 +40,20 @@ if args.jobs < 1:
 parent_folder = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path.append(parent_folder)
 import error
+import scaiev
 
-# Cores whose ISAX is attached over CV-X-IF (cvxif.py) instead of being integrated by SCAIE-V.
-# The results summary prints them as a table of their own. Kept up here because
-# --show-results builds the tables before the `cores` list below exists.
-CVXIF_CORES = ("CV32E40X_UPSTREAM", "CV32E40PX", "CVA6_UPSTREAM")
+def find_cvxif_cores():
+    """Cores whose ISAX is attached over CV-X-IF (cvxif.py) instead of being integrated by
+    SCAIE-V, under their CORE= names: what the core modules in cores/ report."""
+    names = set()
+    def callback(res, _file_path):
+        names.update(kconf_name[len("CORE_"):] for kconf_name, _, core_support in res
+                     if core_support.uses_cvxif())
+    scaiev._collect_available_cores(callback)
+    return names
+
+# The results summary prints these cores as a table of their own.
+CVXIF_CORES = find_cvxif_cores()
 
 def save_results_to_json(folder, results):
     """Save test results to a JSON file for later retrieval."""
@@ -389,7 +398,7 @@ cores = [
     ("CVA6_UPSTREAM",     CoreFeature.NONE,                                                                                          1.0),
 ]
 
-assert set(CVXIF_CORES) <= {entry[0] for entry in cores}, "CVXIF_CORES names a core that is not in `cores`"
+assert CVXIF_CORES <= {entry[0] for entry in cores}, "a CV-X-IF core in cores/ has no entry in `cores`"
 
 if args.cores is not None:
     requested = {c.strip().upper() for c in args.cores.split(",") if c.strip()}
