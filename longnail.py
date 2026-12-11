@@ -177,6 +177,15 @@ def prepare_scheduling(out_dir, ln_path, isax_mlir, prepared_sched_mlir_file, da
         run_cmd.run(out_dir, f"{ln_path} -import-sharing-groups=sharingGroupConfigPath={sharing_group_sel_yaml} {mlir_copy} -o {isax_mlir}", f"Longnail scheduling failed", error.LN_BASE + 6, show_ln_output, 200)
         os.remove(mlir_copy)
 
+    # Decompose wide multiplies onto an N-bit lane grid, between the CoreDSL
+    # lowering and prepare-schedule-lil: the scheduling problem must be built
+    # from the already-decomposed graph, so every tile occupies one slot and
+    # the allocation floor (maxSlotsNeeded) drops to one lane. "0" disables
+    # the pass; the flag is then omitted.
+    decompose_granularity = kconfig_syms['LN_DECOMPOSE_GRANULARITY'].str_value
+    decompose_flags = [f"-decompose-wide-muls=granularity={decompose_granularity}"] \
+        if decompose_granularity not in ("", "0") else []
+
     longnail_prepare_schedule_flags = [
         # Legalize control flow (e.g. switch statements) into scf before any
         # CoreDSL lowering. Both -coredsl-to-python and -lower-coredsl-to-lil
@@ -185,23 +194,10 @@ def prepare_scheduling(out_dir, ln_path, isax_mlir, prepared_sched_mlir_file, da
         "-coredsl-to-python",
         "-lower-coredsl-to-lil",
         f"-max-unroll-factor={kconfig_syms['LN_MAX_LOOP_UNROLL_FACTOR'].str_value}",
+        *decompose_flags,
         f"-prepare-schedule-lil=\"datasheet={datasheet} library={library} opTyLibrary={optylib} schedulingAlgo={sched_algo}\"",
         f"-o {prepared_sched_mlir_file}",
     ]
-    # Decompose wide multiplies onto an N-bit lane grid, between the CoreDSL
-    # lowering and prepare-schedule-lil: the scheduling problem must be built
-    # from the already-decomposed graph, so every tile occupies one slot and
-    # the allocation floor (maxSlotsNeeded) drops to one lane. "0" disables
-    # the pass; the flag is then omitted.
-    decompose_granularity = kconfig_syms['LN_DECOMPOSE_GRANULARITY'].str_value \
-        if 'LN_DECOMPOSE_GRANULARITY' in kconfig_syms else "0"
-    if decompose_granularity not in ("", "0"):
-        # Anchored on the pass it must precede, not on whatever sits in front
-        # of it.
-        idx = next(i for i, f in enumerate(longnail_prepare_schedule_flags)
-                   if f.startswith("-prepare-schedule-lil"))
-        longnail_prepare_schedule_flags.insert(
-            idx, f"-decompose-wide-muls=granularity={decompose_granularity}")
 
     if not skip_scheduling:
         longnail_prep_flags_str = functools.reduce(
