@@ -55,7 +55,7 @@ For CI, configuration is driven by environment variables mapped to Kconfig symbo
 | `LN_MERGE_PIPELINE_STAGES` / `LN_MERGE_PIPELINE_STAGES_SHARE_WINDOWS` | Share pipeline-boundary registers across the mutually-exclusive graphs of a sharing group (`-merge-pipeline-stages`); `SHARE_WINDOWS` also time-multiplexes them across the stages of one II window |
 | `LN_SPLITOP_GEN_TESTBENCH` | Also generate cocotb testbenches for split-op modules |
 | `ONLY_PATCH_CC` | Only build the dynamic-ISAX clang — skip HLS/SCAIE-V/sim (see ONLY_PATCH_CC section below) |
-| `SCAIEV_DO_NOT_REBUILD` | Skip rebuilding SCAIE-V |
+| `SCAIEV_DO_NOT_REBUILD` | Reuse the existing SCAIE-V jar instead of rebuilding it — see "Editing SCAIE-V" below before setting this |
 | `SIM_TB_COMPILE_FLAGS` | Extra compiler flags for testbench compilation |
 | `SCV_INTERNAL_CONTEXTS_AMOUNT` | SCAIE-V multi-context register banking |
 | `CVXIF_INPUT_BUFFER` | CV-X-IF glue option (CV-X-IF cores only; see the CV-X-IF flow section) |
@@ -68,6 +68,24 @@ CORE="CVA5" ISAXES="SBOX" SIM_ENABLE="y" TB_PATH="custom_tbs/sbox.cpp" TB_EXPECT
 ```
 
 Any env var whose name matches a Kconfig symbol is also passed through 1:1 (see `gen_ci_config.py`).
+
+### Editing SCAIE-V
+
+`scaiev.py` runs `mvn package` in `deps/scaie-v/` and then invokes
+`target/SCAIEV-0.0.1-SNAPSHOT-jar-with-dependencies.jar`. The **jar** generates the
+core integration — never `target/classes/`.
+
+⚠️ `SCAIEV_DO_NOT_REBUILD=y` skips that build and reuses whatever jar is already
+there, so edits under `deps/scaie-v/src/` do not reach the generated RTL. The
+failure mode is silent: the run completes normally, the core comes out unpatched,
+and the symptom is indistinguishable from the change being wrong. A Java LSP
+(metals) may keep `target/classes/` current, which makes the tree look rebuilt
+when the jar is months old.
+
+**After editing anything under `deps/scaie-v/src/`, run `mvn package` in
+`deps/scaie-v/`** before the next run, or leave `SCAIEV_DO_NOT_REBUILD` unset.
+To confirm a change took effect, compare the jar's mtime against the edited source,
+or grep the generated core sources under the run's output directory for the emitted text.
 
 ### `ONLY_PATCH_CC` Mode
 
