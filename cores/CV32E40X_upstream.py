@@ -1,6 +1,6 @@
 import os
 
-from cores.utils.cv32e40_testbench import CV32E40Testbench
+from cores.utils.cv32e40 import CV32E40Testbench, CV32E40XSynthesisSources
 from cores.utils.helpers import read_flist
 from cvxif import CVXIFCoreSupport
 from scaiev import CoreExtensions
@@ -25,7 +25,7 @@ from scaiev import CoreExtensions
 CV32E40X_UPSTREAM_DIR = os.path.join("deps", "cv32e40x")
 
 
-class CV32E40XUpstreamSupport(CV32E40Testbench, CVXIFCoreSupport):
+class CV32E40XUpstreamSupport(CV32E40Testbench, CV32E40XSynthesisSources, CVXIFCoreSupport):
     def copy_blacklist(self) -> list[str]:
         # sva/ stays: the manifest +incdir+'s it (harmless with
         # COREV_ASSERT_OFF, but the filelist should not dangle).
@@ -78,17 +78,6 @@ class CV32E40XUpstreamSupport(CV32E40Testbench, CVXIFCoreSupport):
     def get_top_module(self) -> str:
         # The interface of SCAIE-V's maketop top, module name included.
         return "top"
-
-    def filter_synthesis_core_srcs(self, core_srcs, core_dir) -> list[str]:
-        # The upstream manifest lists simulation-only RVFI files
-        # (unsynthesizable: `parameter string` in cv32e40x_rvfi_sim_trace.sv)
-        # and the RVFI wrapper around the core.
-        markers = ("cv32e40x_rvfi", "cv32e40x_wrapper.sv")
-        kept = [s for s in core_srcs if not any(m in s for m in markers)]
-        if len(kept) != len(core_srcs):
-            print(f" - CV32E40X_upstream: dropped {len(core_srcs) - len(kept)} "
-                  f"simulation-only core source(s) from the synthesis list")
-        return kept
 
     def get_cvxif_core_filelist(self, core_dir):
         srcs, incs, _ = read_flist(os.path.join(core_dir, "cv32e40x_manifest.flist"),

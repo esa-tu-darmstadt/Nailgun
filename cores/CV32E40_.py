@@ -1,7 +1,7 @@
 import os
 
 from scaiev import CoreSupport, CoreExtensions
-from cores.utils.cv32e40_testbench import CV32E40Testbench
+from cores.utils.cv32e40 import CV32E40Testbench, CV32E40XSynthesisSources
 from cores.utils.helpers import read_flist
 
 import yaml
@@ -24,7 +24,10 @@ class CV32E40_Support(CV32E40Testbench, CoreSupport):
     def get_specific_startup_file(self) -> str:
         return self._get_specific_startup_file("CV32E40X")
 
-class CV32E40XSupport(CV32E40_Support):
+# The top's cv32e40x_core_log and the wrapper's ex_wb_pipe relay feeding it
+# are simulation-only too; SCAIE-V's top template and the fork's
+# cv32e40x_scaiev_wrapper.sv guard them with `ifndef SYNTHESIS.
+class CV32E40XSupport(CV32E40XSynthesisSources, CV32E40_Support):
     def has_isax_support(self) -> bool:
         return True
     def get_longnail_datasheet_name(self) -> str:
