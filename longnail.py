@@ -211,57 +211,29 @@ def slot_binding_opt_flag(kconfig_syms):
     return f"-optimize-slot-bindings=\"timeout={osb_timeout} solver={ilp_solver}\""
 
 
-def slot_bindings_optimized(kconfig_syms):
-    """True when the slot-binding optimization is enabled. It runs right after scheduling
-    and is persisted in the scheduling solutions MLIR; HW generation only runs it itself
-    for a replayed MLIR that lacks it (see supplied_solutions_lack_slot_binding_opt)."""
-    return (kconfig_syms['LN_SCHED_ALGO_MI'].str_value == "y"
-            and kconfig_syms['LN_OPTIMIZE_SLOT_BINDINGS'].str_value == "y")
-
-
 def mrt_dump_path(out_dir, iteration, when):
     """ASCII MRT dump taken `when` ('before'/'after') the slot-binding optimization. The
-    'after' dump doubles as the marker that tells whether a scheduling solutions MLIR
-    already carries optimized slot bindings."""
+    'after' dump doubles as the marker that a scheduling solutions MLIR already carries
+    optimized slot bindings: it is written in the same step that rewrites the MLIR."""
     return os.path.abspath(os.path.join(out_dir,
                                         f"mrt_{when}_slot_binding_opt_{iteration}.txt"))
 
 
-def supplied_solutions_lack_slot_binding_opt(sched_sol_mlir_file):
-    """True if a replayed scheduling solutions MLIR (SOLUTION_MLIR_ENTRY_POINT) was
-    produced WITHOUT the post-scheduling slot-binding optimization, i.e. still carries the
-    raw ResourceSharing bindings. The 'after' MRT dump is the marker: it is written in the
-    same step that rewrites the MLIR."""
-    m = re.search(r"_(\d+)\.mlir$", os.path.basename(sched_sol_mlir_file))
-    return not os.path.exists(mrt_dump_path(os.path.dirname(sched_sol_mlir_file),
-                                            int(m.group(1)) if m else 0, "after"))
-
-
-def dump_mrt(out_dir, ln_path, mlir_file, dest_path, show_ln_output):
-    """Write the ASCII MRT of every scheduling solution in `mlir_file` to `dest_path`.
-
-    `-visualize-mrt` prints to stdout and has no output-file option, so the dump is taken
-    in its own (read-only, sub-second) longnail-opt invocation and redirected — that keeps
-    the before/after states in two separate, diffable files instead of interleaved in one
-    log."""
-    run_cmd.run(out_dir, f"{ln_path} -visualize-mrt {mlir_file} -o /dev/null > {dest_path}",
-                "Longnail MRT visualization failed", error.LN_BASE + 11, show_ln_output, 200)
-
-
 def optimize_slot_bindings_after_scheduling(out_dir, ln_path, sched_sol_mlir_file,
                                             iteration, kconfig_syms, show_ln_output):
-    """Run the ILP slot-binding optimization on the SCHEDULING result, in place.
+    """Run the ILP slot-binding optimization on the scheduling result, in place.
 
-    Applied once to the scheduling solutions and written back into
-    scheduling_solutions_<n>.mlir. Every HW-gen that later replays that MLIR
-    (SOLUTION_MLIR_ENTRY_POINT — e.g. an evaluation sweep building one design per
-    solution) then inherits the optimized bindings instead of re-solving the same ILP per
-    design. The trade-off: ALL candidate solutions are optimized, including those a single
-    run discards right after selecting one.
+    Applied once to all candidate solutions and written back into
+    scheduling_solutions_<n>.mlir, so every HW-gen that replays that MLIR
+    (SOLUTION_MLIR_ENTRY_POINT) inherits the optimized bindings instead of re-solving the
+    ILP. The MRT before and after is dumped next to the MLIR."""
+    def dump_mrt(when):
+        # -visualize-mrt prints to stdout and has no output-file option.
+        run_cmd.run(out_dir, f"{ln_path} -visualize-mrt {sched_sol_mlir_file} -o /dev/null "
+                    f"> {mrt_dump_path(out_dir, iteration, when)}",
+                    "Longnail MRT visualization failed", error.LN_BASE + 11, show_ln_output, 200)
 
-    The MRT before and after is dumped next to the MLIR for evaluation."""
-    dump_mrt(out_dir, ln_path, sched_sol_mlir_file,
-             mrt_dump_path(out_dir, iteration, "before"), show_ln_output)
+    dump_mrt("before")
     # Never `-o` the input file: longnail-opt truncates the output stream on open.
     optimized = sched_sol_mlir_file + ".slotopt"
     run_cmd.run(out_dir,
@@ -269,8 +241,7 @@ def optimize_slot_bindings_after_scheduling(out_dir, ln_path, sched_sol_mlir_fil
                 "Longnail slot binding optimization failed", error.LN_BASE + 10,
                 show_ln_output, 200)
     os.replace(optimized, sched_sol_mlir_file)
-    dump_mrt(out_dir, ln_path, sched_sol_mlir_file,
-             mrt_dump_path(out_dir, iteration, "after"), show_ln_output)
+    dump_mrt("after")
 
 
 def map_heuristic_to_ln_arg(kconfig_syms):
@@ -465,11 +436,13 @@ def run_longnail(mlir_paths, datasheet, kconfig_syms, out_dir, iteration, critic
     if is_first_iter and not skip_prepare_scheduling:
         print(" - Prepare for scheduling")
         prepare_scheduling(out_dir, ln_path, isax_mlir, prepared_sched_mlir_file, datasheet, kconfig_syms, skip_scheduling, show_ln_output)
+    optimize_slot_bindings = (kconfig_syms['LN_SCHED_ALGO_MI'].str_value == "y"
+                              and kconfig_syms['LN_OPTIMIZE_SLOT_BINDINGS'].str_value == "y")
     optimize_in_hw_gen = False
     if not skip_scheduling:
         print(" - Run scheduling")
         sched_sol_mlir_file, sched_sol_kconf_file = run_scheduling(out_dir, ln_path, critical_chains, prepared_sched_mlir_file, sched_sol_mlir_file, sched_sol_kconf_file, iteration, kconfig_syms, show_ln_output)
-        if slot_bindings_optimized(kconfig_syms):
+        if optimize_slot_bindings:
             print(" - Optimize slot bindings (on the scheduling solutions)")
             optimize_slot_bindings_after_scheduling(out_dir, ln_path, sched_sol_mlir_file,
                                                     iteration, kconfig_syms, show_ln_output)
@@ -477,10 +450,12 @@ def run_longnail(mlir_paths, datasheet, kconfig_syms, out_dir, iteration, critic
         sched_sol_mlir_file = prepared_sched_mlir_file
         sched_sol_kconf_file = os.path.join(os.path.dirname(sched_sol_mlir_file), "Kconfig_0")
         # The supplied MLIR normally carries the optimized bindings already. One that was
-        # scheduled without the optimization would silently lose it, so solve in HW-gen
-        # for exactly those.
-        optimize_in_hw_gen = (slot_bindings_optimized(kconfig_syms)
-                              and supplied_solutions_lack_slot_binding_opt(sched_sol_mlir_file))
+        # scheduled without the optimization (no 'after' MRT dump next to it) would
+        # silently lose it, so solve in HW-gen for exactly those.
+        m = re.search(r"_(\d+)\.mlir$", os.path.basename(sched_sol_mlir_file))
+        marker = mrt_dump_path(os.path.dirname(sched_sol_mlir_file),
+                               int(m.group(1)) if m else 0, "after")
+        optimize_in_hw_gen = optimize_slot_bindings and not os.path.exists(marker)
         if optimize_in_hw_gen:
             print(f"   Note: {os.path.relpath(sched_sol_mlir_file, '.')} was scheduled without "
                   "the slot-binding optimization -- optimizing during HW generation instead.")
