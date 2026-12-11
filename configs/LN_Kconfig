@@ -28,6 +28,31 @@ menu "Longnail HLS configuration"
 	config LN_LATENCY_1_OPS_LATCH_INPUTS
 		bool "Assume latency=1 operations latch their inputs"
 		default y
+	config LN_DECOMPOSE_GRANULARITY
+		string "Decompose wide multiplies onto a lane grid of N bits (0 = off)"
+		default "0"
+		help
+		  Runs -decompose-wide-muls with this lane width before the scheduling
+		  problem is built: a width-W multiply becomes (W/N)^2 single-lane tile
+		  products (or W/N*(W/N+1)/2 for a truncating comb.mul) plus explicit
+		  cross-tile accumulation. Every tile then spans exactly ONE lane, so
+		  the shared multiplier instance carries no cross-lane tiles and
+		  maxSlotsNeeded drops to 1 -- which lifts the allocation floor and lets
+		  the scheduler fold the tiles onto fewer physical lanes as II grows.
+		  The accumulation adders are ordinary comb.add ops: each must fit one
+		  clock cycle and counts against the operator library's add limit.
+
+		  May be a COMMA-SEPARATED LIST of candidate lane widths, tried in order
+		  per multiply; the first that divides that multiply's operand width
+		  wins. That decomposes operands of different widths at their own lane
+		  width in one run: "16,12" puts a 32x32 multiply on 16-bit lanes and a
+		  24x24 one on 12-bit lanes, which no single value can (16 does not
+		  divide 24, 12 does not divide 32).
+
+		  Requires W % N == 0; other multiplies are left untouched, as are ops
+		  already at or below N bits. At II=1 the tiles co-fire, so the slot
+		  count rises to match: it only pays when II may rise or when N matches
+		  a lane grid other operations already need.
 	config LN_SCHEDULE_TIMEOUT
 		int "Longnail scheduling timeout in seconds"
 		default 10
@@ -59,6 +84,15 @@ menu "Longnail HLS configuration"
 		config LN_SOLVER_USE_GUROBI
 			bool "Use Gurobi (license required)"
 	endchoice
+	config LN_ILP_THREADS
+		int "ILP solver threads (0 = the CPUs the process may use)"
+		default 0
+		help
+		  Passed to the scheduler as -ilp-threads; applies to the
+		  multi-threaded backends (Gurobi, CP-SAT). 0 uses the CPUs in the
+		  process's affinity mask, which taskset, cpusets and Slurm's core
+		  confinement restrict. A CPU quota alone (e.g. docker --cpus) does
+		  not show in the mask: set the thread count explicitly there.
 	config LN_FORCE_MIN_II_SOLUTIONS
 		bool "Longnail always use min II solution"
 		default n
@@ -106,13 +140,24 @@ menu "Longnail HLS configuration"
 			depends on LN_SCHED_ALGO_MI
 			bool "Run ILP slot-binding optimization"
 			default y
+			help
+			  Runs right after scheduling, on ALL candidate solutions, and
+			  is written back into scheduling_solutions_<n>.mlir. Every
+			  HW-gen run that replays that MLIR (SOLUTION_MLIR_ENTRY_POINT,
+			  e.g. an evaluation sweep that builds one design per solution)
+			  inherits the optimized bindings instead of re-solving the ILP.
+			  The MRT before/after is dumped next to the MLIR
+			  (mrt_{before,after}_slot_binding_opt_<n>.txt). HW-gen only
+			  runs the optimization itself (on the selected solution) for a
+			  supplied MLIR that was scheduled without it, recognised by
+			  the missing 'after' dump next to it.
 		config LN_OPTIMIZE_SLOT_BINDINGS_TIMEOUT
 			depends on LN_OPTIMIZE_SLOT_BINDINGS
 			int "Slot-binding optimization timeout (seconds)"
 			default 10
 		config LN_VISUALIZE_MRT
 			depends on LN_SCHED_ALGO_MI
-			bool "Print ASCII MRT visualization before/after slot-binding optimization"
+			bool "Print ASCII MRT visualization of the selected solution during HW-gen (before/after a HW-gen slot-binding optimization)"
 			default n
 		config LN_SPLITOP_GEN_TESTBENCH
 			depends on LN_SCHED_ALGO_MI
@@ -122,6 +167,10 @@ menu "Longnail HLS configuration"
 	config LN_MERGE_PIPELINE_STAGES
 		depends on LN_SCHED_ALGO_MI
 		bool "Share pipeline registers across mutually-exclusive graphs"
+		default n
+	config LN_MERGE_PIPELINE_STAGES_SHARE_WINDOWS
+		depends on LN_MERGE_PIPELINE_STAGES
+		bool "Also time-multiplex pipeline registers across the stages of one II window"
 		default n
 	menu "Debugging"
 		config LN_ALWAYS_SHOW_OUTPUT
